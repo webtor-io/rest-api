@@ -1,6 +1,11 @@
 definitions:
   services.ErrorResponse:
     properties:
+      candidates:
+        description: Candidates are the torrents of a page with several (code link_several).
+        items:
+          $ref: '#/definitions/services.LinkCandidate'
+        type: array
       code:
         description: Code tells refusals apart (private_torrent, private_magnet, ...).
         type: string
@@ -102,6 +107,16 @@ definitions:
         type: string
       srclang:
         type: string
+    type: object
+  services.LinkCandidate:
+    properties:
+      infohash:
+        type: string
+      name:
+        type: string
+      size:
+        description: 0 when unknown
+        type: integer
     type: object
   services.ListItem:
     properties:
@@ -268,6 +283,8 @@ paths:
         A magnet with tr= for a stored private torrent goes through when the caller has a record of it. Otherwise its trackers are checked: accepted stores it for the caller and answers "verified": "accepted"; refused is 422 private_tracker_refused with the tracker's reason; invalid is 422 private_no_tracker; an unavailable check is 503 private_verify_unavailable with Retry-After. Checks are limited per user: 429 with Retry-After.
         An infohash or a magnet without tr= of a stored private torrent is answered as GET /resource/{resource_id}: 403 private_torrent (reason sign_in, no_record or token_in_query) or 403 private_unavailable.
         A private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.
+        The body may also be the web address (http:// or https://) of a page with a torrent or of a .torrent file, when links are on (LINK_DOORS and MAGNET2TORRENT_SERVICE_HOST are set). The answer is the same ResourceResponse as for the torrent.
+        Refusals carry ErrorResponse.code. 422: link_none, link_listing, link_several (with candidates [{name, size, infohash}]: repeat with ?pick=<infohash> and the same body), link_protected, link_refused, link_timeout, link_local, link_file, link_cloud, link_platform, link_signed. 403: link_door. 429: link_rate and link_busy, with Retry-After. 408: the client went away. 503: magnet2torrent is unavailable.
       parameters:
       - description: resource
         example: '"magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.empire-js.us%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&tr=wss%3A%2F%2Ftracker.fastcast.nz&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F"'
@@ -276,6 +293,10 @@ paths:
         required: true
         schema:
           type: string
+      - description: infohash of the torrent to open when a page has several (link_several)
+        in: query
+        name: pick
+        type: string
       produces:
       - application/json
       responses:

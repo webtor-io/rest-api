@@ -117,6 +117,18 @@ var (
 		Name:      "record_lookups_total",
 		Help:      "Access checks (Touch with the caller) of private torrents in torrent-store, by outcome.",
 	}, []string{"outcome"})
+
+	// Web addresses posted to POST /resource/ (postLink), by what they opened:
+	// outcome is ok, a link_* code, refused (any other 4xx: a ban, the
+	// stoplist, private_*, a malformed address), canceled (408: the client
+	// left) or error (5xx); door is the LINK_DOORS entry the caller's domain
+	// claim matched, other when none did. Series are created at 0 by newLinks.
+	linkInsertTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "link",
+		Name:      "insert_total",
+		Help:      "Web addresses posted to POST /resource/, by kind, outcome and door.",
+	}, []string{"kind", "outcome", "door"})
 )
 
 func init() {

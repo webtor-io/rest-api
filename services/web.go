@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -58,9 +59,11 @@ type Web struct {
 	secret string
 	// vl caps the tracker checks (Verify) of a known private magnet per uid.
 	vl *verifyLimiter
+	// links opens a web address posted to /resource/; nil: links are off.
+	links *Links
 }
 
-func NewWeb(c *cli.Context, rm *ResourceMap, co *List, ex *Export, st *SpeedTest) *Web {
+func NewWeb(c *cli.Context, rm *ResourceMap, co *List, ex *Export, st *SpeedTest, lk *Links) *Web {
 	return &Web{
 		host:   c.String(webHostFlag),
 		port:   c.Int(webPortFlag),
@@ -70,6 +73,7 @@ func NewWeb(c *cli.Context, rm *ResourceMap, co *List, ex *Export, st *SpeedTest
 		st:     st,
 		secret: c.String(exportApiSecretFlag),
 		vl:     newVerifyLimiter(),
+		links:  lk,
 	}
 }
 
@@ -111,7 +115,10 @@ var errBodyTooLarge = &apiError{
 // @Description A magnet with tr= for a stored private torrent goes through when the caller has a record of it. Otherwise its trackers are checked: accepted stores it for the caller and answers "verified": "accepted"; refused is 422 private_tracker_refused with the tracker's reason; invalid is 422 private_no_tracker; an unavailable check is 503 private_verify_unavailable with Retry-After. Checks are limited per user: 429 with Retry-After.
 // @Description An infohash or a magnet without tr= of a stored private torrent is answered as GET /resource/{resource_id}: 403 private_torrent (reason sign_in, no_record or token_in_query) or 403 private_unavailable.
 // @Description A private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.
+// @Description The body may also be the web address (http:// or https://) of a page with a torrent or of a .torrent file, when links are on (LINK_DOORS and MAGNET2TORRENT_SERVICE_HOST are set). The answer is the same ResourceResponse as for the torrent.
+// @Description Refusals carry ErrorResponse.code. 422: link_none, link_listing, link_several (with candidates [{name, size, infohash}]: repeat with ?pick=<infohash> and the same body), link_protected, link_refused, link_timeout, link_local, link_file, link_cloud, link_platform, link_signed. 403: link_door. 429: link_rate and link_busy, with Retry-After. 408: the client went away. 503: magnet2torrent is unavailable.
 // @Param resource body string true "resource" example("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.empire-js.us%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&tr=wss%3A%2F%2Ftracker.fastcast.nz&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F")
+// @Param pick query string false "infohash of the torrent to open when a page has several (link_several)"
 // @Schemes
 // @Tags   resource
 // @Accept */*
@@ -145,26 +152,41 @@ func (s *Web) postResource(g *gin.Context) {
 		g.AbortWithError(http.StatusInternalServerError, err)
 		return
 	}
-	ctx := g.Request.Context()
 	cl := readClaims(g, s.secret)
-	u := cl.uploader()
+	if s.links != nil && isLinkBody(bb) {
+		s.postLink(g, string(bytes.TrimSpace(bb)), cl)
+		return
+	}
 	r, err := s.rm.parse(bb)
 	if err != nil {
 		g.Error(err)
 		return
 	}
+	rr, err := s.storeParsed(g, r, bb, cl)
+	if err != nil {
+		g.Error(err)
+		return
+	}
+	g.PureJSON(http.StatusOK, rr)
+}
+
+// storeParsed stores r, parsed from b, for the caller and returns what
+// POST /resource/ answers: a body posted as is, or the .torrent or magnet a
+// web address led to.
+func (s *Web) storeParsed(g *gin.Context, r *Resource, b []byte, cl callerClaims) (*ResourceResponse, error) {
+	ctx := g.Request.Context()
+	u := cl.uploader()
 	res, resolved := r, false
+	var err error
 	if r.Type == ResourceTypeTorrent && r.Private {
 		// Pushed here, with this caller, on every upload: the record is
 		// theirs, and the resource cache is shared between callers. The
 		// answer is the parsed torrent, stripped of its trackers.
-		if _, err := s.rm.pushPrivate(ctx, bb, u); err != nil {
-			g.Error(err)
-			return
+		if _, err := s.rm.pushPrivate(ctx, b, u); err != nil {
+			return nil, err
 		}
-	} else if res, resolved, err = s.rm.getParsedAs(ctx, r, bb, u); err != nil {
-		g.Error(err)
-		return
+	} else if res, resolved, err = s.rm.getParsedAs(ctx, r, b, u); err != nil {
+		return nil, err
 	}
 	// A private torrent this request pushed, as a .torrent or a magnet it
 	// resolved, was pushed for this caller. Any other is read from a stored
@@ -173,14 +195,13 @@ func (s *Web) postResource(g *gin.Context) {
 	// by the access rule.
 	verified := ""
 	if !resolved && res.Private && r.Type != ResourceTypeTorrent {
-		if r.Type == ResourceTypeMagnet && !bareMagnet(r, bb) {
-			verified, err = s.knownPrivateMagnet(g, res, bb, cl)
+		if r.Type == ResourceTypeMagnet && !bareMagnet(r, b) {
+			verified, err = s.knownPrivateMagnet(g, res, b, cl)
 		} else {
 			_, err = s.privateAllowed(g, res, routePost)
 		}
 		if err != nil {
-			g.Error(err)
-			return
+			return nil, err
 		}
 	}
 	rr := &ResourceResponse{
@@ -191,7 +212,7 @@ func (s *Web) postResource(g *gin.Context) {
 		Verified:  verified,
 	}
 	s.fillResourceStructure(rr, res)
-	g.PureJSON(http.StatusOK, rr)
+	return rr, nil
 }
 
 // @Summary Returns resource
@@ -508,28 +529,37 @@ func (s *Web) errorHandler(c *gin.Context) {
 		} else {
 			log.Error(err)
 		}
-		c.PureJSON(ae.Status, &ErrorResponse{Error: ae.Msg, Code: ae.Code, Reason: ae.Reason})
+		c.PureJSON(ae.Status, &ErrorResponse{Error: ae.Msg, Code: ae.Code, Reason: ae.Reason, Candidates: ae.Candidates})
 		return
 	}
 	log.Error(err)
+	c.PureJSON(errorStatus(err.Err), &ErrorResponse{Error: err.Error()})
+}
 
-	status := http.StatusInternalServerError
-
-	if strings.Contains(err.Error(), "failed to parse") {
-		status = http.StatusBadRequest
-	} else if strings.Contains(err.Error(), "forbidden") {
-		status = http.StatusForbidden
-	} else if strings.Contains(err.Error(), "not found") {
-		status = http.StatusNotFound
-	} else if strings.Contains(err.Error(), "timeout") {
-		status = http.StatusRequestTimeout
-	} else if strings.Contains(err.Error(), "deadline exceeded") {
+// errorStatus is the status errorHandler answers err with.
+func errorStatus(err error) int {
+	var pe *lazymap.PanicError
+	var ae *apiError
+	switch msg := err.Error(); {
+	case errors.As(err, &pe):
+		return http.StatusInternalServerError
+	case errors.As(err, &ae):
+		return ae.Status
+	case strings.Contains(msg, "failed to parse"):
+		return http.StatusBadRequest
+	case strings.Contains(msg, "forbidden"):
+		return http.StatusForbidden
+	case strings.Contains(msg, "not found"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "timeout"):
+		return http.StatusRequestTimeout
+	case strings.Contains(msg, "deadline exceeded"):
 		// Upstream ran out of time, not the client — 504, so consumers
 		// (RapidAPI et al.) can tell a transient dependency stall from a bug
 		// on our side and retry instead of filing a bug report.
-		status = http.StatusGatewayTimeout
+		return http.StatusGatewayTimeout
 	}
-	c.PureJSON(status, &ErrorResponse{Error: err.Error()})
+	return http.StatusInternalServerError
 }
 
 func (s *Web) Serve() error {

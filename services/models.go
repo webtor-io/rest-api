@@ -35,6 +35,16 @@ type ErrorResponse struct {
 	Code string `json:"code,omitempty"`
 	// Reason refines Code (for private_torrent: sign_in, no_record, token_in_query).
 	Reason string `json:"reason,omitempty"`
+	// Candidates are the torrents of a page with several (code link_several).
+	Candidates []LinkCandidate `json:"candidates,omitempty"`
+}
+
+// LinkCandidate is one torrent of a page with several: POST the same address
+// again with ?pick=<infohash> to open it. The JSON is web-ui's contract.
+type LinkCandidate struct {
+	Name     string `json:"name"`
+	Size     int64  `json:"size"` // 0 when unknown
+	InfoHash string `json:"infohash"`
 }
 
 type ListType string

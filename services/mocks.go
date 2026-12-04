@@ -88,6 +88,11 @@ func (s *Magnet2TorrentClientMock) Verify(ctx context.Context, in *m2tp.VerifyRe
 	r, _ := args.Get(0).(*m2tp.VerifyReply)
 	return r, args.Error(1)
 }
+func (s *Magnet2TorrentClientMock) Probe(ctx context.Context, in *m2tp.ProbeRequest, opts ...grpc.CallOption) (*m2tp.ProbeReply, error) {
+	args := s.Called(ctx, in, opts)
+	r, _ := args.Get(0).(*m2tp.ProbeReply)
+	return r, args.Error(1)
+}
 
 type Magnet2TorrentMock struct {
 	m *Magnet2TorrentClientMock
