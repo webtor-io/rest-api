@@ -24,6 +24,7 @@ func makeServeCMD() cli.Command {
 
 func configureServe(c *cli.Command) {
 	c.Flags = cs.RegisterProbeFlags(c.Flags)
+	c.Flags = cs.RegisterRedisClientFlags(c.Flags)
 	c.Flags = cs.RegisterPromFlags(c.Flags)
 	c.Flags = cs.RegisterPprofFlags(c.Flags)
 	c.Flags = s.RegisterWebFlags(c.Flags)
@@ -94,6 +95,11 @@ func serve(c *cli.Context) error {
 
 	// Setting Links (nil: off)
 	lk := s.NewLinks(c, m2t)
+	if lk != nil { // without links no Redis client is made
+		rc := cs.NewRedisClient(c)
+		defer rc.Close()
+		lk.WithRedis(rc.Get())
+	}
 
 	// Setting ResourceMap
 	rm := s.NewResourceMap(ts, m2t, s.NewUploadManifest(c, httpCl))

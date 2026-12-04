@@ -553,3 +553,95 @@ func TestLinkProbeOutlivesFirstCaller(t *testing.T) {
 	assert.EqualValues(t, 1, calls.Load())
 	assert.EqualValues(t, 1, counter(t, canceled)-before)
 }
+
+func TestLinkRateKey(t *testing.T) {
+	for name, c := range map[string]struct {
+		cl   callerClaims
+		want string
+	}{
+		"uid":           {callerClaims{UID: uidA, raw: jwt.MapClaims{"remoteAddress": "203.0.113.7"}}, "uid:" + uidA},
+		"ipv4":          {callerClaims{raw: jwt.MapClaims{"remoteAddress": "203.0.113.7"}}, "ip:203.0.113.7"},
+		"ipv4 in ipv6":  {callerClaims{raw: jwt.MapClaims{"remoteAddress": "::ffff:203.0.113.7"}}, "ip:203.0.113.7"},
+		"ipv6 /64":      {callerClaims{raw: jwt.MapClaims{"remoteAddress": "2001:db8:1:2:aaaa::1"}}, "ip:2001:db8:1:2::/64"},
+		"ipv6 same /64": {callerClaims{raw: jwt.MapClaims{"remoteAddress": "2001:db8:1:2:bbbb::2"}}, "ip:2001:db8:1:2::/64"},
+		"ipv6 next /64": {callerClaims{raw: jwt.MapClaims{"remoteAddress": "2001:db8:1:3::1"}}, "ip:2001:db8:1:3::/64"},
+		"garbage":       {callerClaims{raw: jwt.MapClaims{"remoteAddress": "x"}}, "none"},
+		"no token":      {callerClaims{}, "none"},
+	} {
+		if got := linkRateKey(c.cl); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// postN sends n copies of a link with tok and returns the status codes.
+func postN(h http.Handler, tok string, n int) []int {
+	var out []int
+	for range n {
+		out = append(out, sendCtx(context.Background(), h, tok, "https://example.org/t/1").Code)
+	}
+	return out
+}
+
+func repeat(code, n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = code
+	}
+	return out
+}
+
+func TestLinkRateLimited(t *testing.T) {
+	m := probing(refusalReply("none"), nil)
+	m.m.On("Magnet2Torrent", mock.Anything, mock.Anything, mock.Anything).Return(&m2tp.Magnet2TorrentReply{Torrent: loadSintel(t)}, nil).Maybe()
+	h, _, ts := linkWeb(t, m, "webtor.io")
+	ts.On("Touch", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.NotFound, "not found")).Maybe()
+	ts.On("Push", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushReply{}, nil).Maybe()
+	tok := siteToken(t, "webtor.io", "", "203.0.113.7")
+	limited := linkInserts("link_rate", "webtor.io")
+	before := counter(t, limited)
+	assert.Equal(t, repeat(422, 10), postN(h, tok, 10))
+	rec := sendCtx(context.Background(), h, tok, "https://example.org/t/1")
+	assert.Equal(t, 429, rec.Code)
+	assert.JSONEq(t, `{"error":"too many links in a row: wait a minute; magnets are not limited","code":"link_rate"}`, rec.Body.String())
+	assert.Equal(t, "10", rec.Header().Get("Retry-After"))
+	assert.Equal(t, 1.0, counter(t, limited)-before)
+	// Only the address branch is limited.
+	rec = sendCtx(context.Background(), h, tok, sintelMagnet)
+	assert.NotEqual(t, 429, rec.Code, rec.Body.String())
+}
+
+func TestLinkRateRapidAPIPerKey(t *testing.T) {
+	m := probing(refusalReply("none"), nil)
+	h, _, _ := linkWeb(t, m, "rapidapi.com")
+	a := siteToken(t, "rapidapi.com", uidA, "203.0.113.7") // one NAT, two keys
+	assert.Equal(t, repeat(422, 10), postN(h, a, 10))
+	assert.Equal(t, []int{429}, postN(h, a, 1))
+	assert.Equal(t, []int{422}, postN(h, siteToken(t, "rapidapi.com", uidB, "203.0.113.7"), 1))
+}
+
+func TestLinkRateCommonBucket(t *testing.T) {
+	m := probing(refusalReply("none"), nil)
+	h, _, _ := linkWeb(t, m, "webtor.io")
+	assert.Equal(t, repeat(422, 10), postN(h, siteToken(t, "webtor.io", "", ""), 10))
+	assert.Equal(t, []int{429}, postN(h, signed(t, jwt.MapClaims{"domain": "webtor.io", "sessionID": "other"}), 1))
+}
+
+func TestLinkRateClosedDoorFree(t *testing.T) {
+	m := probing(refusalReply("none"), nil)
+	h, _, _ := linkWeb(t, m, "webtor.io")
+	assert.Equal(t, repeat(403, 20), postN(h, siteToken(t, "other.example", "", "203.0.113.7"), 20))
+	assert.Equal(t, []int{422}, postN(h, siteToken(t, "webtor.io", "", "203.0.113.7"), 1))
+}
+
+func TestLinkRateShared(t *testing.T) {
+	cl := newTestRedis(t)
+	m := probing(refusalReply("none"), nil)
+	h1, w1, _ := linkWeb(t, m, "webtor.io")
+	h2, w2, _ := linkWeb(t, m, "webtor.io")
+	w1.links.WithRedis(cl)
+	w2.links.WithRedis(cl)
+	tok := siteToken(t, "webtor.io", "", "203.0.113.7")
+	assert.Equal(t, repeat(422, 10), postN(h1, tok, 10))
+	assert.Equal(t, []int{429}, postN(h2, tok, 1))
+}

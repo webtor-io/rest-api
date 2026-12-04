@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
+	"github.com/redis/go-redis/v9"
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	"github.com/webtor-io/lazymap"
@@ -32,6 +35,12 @@ const (
 	linkProbeTimeout = 50 * time.Second
 	// linkBusyRetryAfter is the Retry-After of link_busy, in seconds.
 	linkBusyRetryAfter = 30
+
+	// 6 insertions a minute, a burst of 10. The prefix is not web-ui's rl:link:
+	// both limiters live in one Dragonfly and must not spend each other's budget.
+	linkRatePerSecond = 6.0 / 60
+	linkRateBurst     = 10
+	linkRatePrefix    = "rl:restapi:link"
 
 	linkKindTorrent = "torrent"
 	linkDoorOther   = "other" // the door label of a domain claim no door matched
@@ -103,6 +112,9 @@ type Links struct {
 	// from it is stored per request, for that caller.
 	probes  *lazymap.LazyMap[*m2tp.ProbeReply]
 	noProbe sync.Once // the warning about a magnet2torrent without Probe
+	// limit is the bucket of insertions by address: this process's until
+	// WithRedis puts it in Redis for every replica.
+	limit *RateLimiter
 }
 
 func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
@@ -144,6 +156,7 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 			Expire:      60 * time.Second,
 			Capacity:    64,
 		}),
+		limit: NewRateLimiterWith(linkRatePerSecond, linkRateBurst),
 	}
 	for _, d := range doors {
 		l.doors[d] = true
@@ -159,6 +172,29 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 		}
 	}
 	return l
+}
+
+// WithRedis moves the insertion bucket into Redis, shared by the replicas.
+func (l *Links) WithRedis(cl redis.UniversalClient) *Links {
+	l.limit = l.limit.WithRedis(cl, linkRatePrefix)
+	return l
+}
+
+// linkRateKey is whose bucket an insertion spends: the user's, else the
+// guest's address (IPv6 by its /64), else one bucket for everyone without either.
+func linkRateKey(cl callerClaims) string {
+	if cl.UID != "" {
+		return "uid:" + cl.UID
+	}
+	ra, _ := cl.raw["remoteAddress"].(string)
+	a, err := netip.ParseAddr(ra)
+	if err != nil {
+		return "none"
+	}
+	if a = a.Unmap(); a.Is6() {
+		return "ip:" + netip.PrefixFrom(a, 64).Masked().String()
+	}
+	return "ip:" + a.String()
 }
 
 // isLinkBody: b, blanks around it dropped, starts with http:// or https://
@@ -240,6 +276,13 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, open bool) 
 	pick := strings.ToLower(g.Query("pick"))
 	if pick != "" && (len(pick) != 40 || !sha1R.MatchString(pick)) {
 		return nil, errLinkPick
+	}
+	// After the door, before the map: a closed door spends nothing, a repeat
+	// of an address answered from the map does.
+	if d, ok := s.links.limit.Take(linkRateKey(cl)); !ok {
+		e := linkError(http.StatusTooManyRequests, codeLinkRate)
+		e.RetryAfter = max(1, int(math.Ceil(d.Seconds())))
+		return nil, e
 	}
 	// url.Parse has put the scheme in lower case.
 	rep, err := s.links.probe(u.String(), pick)
