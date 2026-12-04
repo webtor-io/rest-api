@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -20,12 +19,14 @@ import (
 	"github.com/urfave/cli"
 	"github.com/webtor-io/lazymap"
 	m2tp "github.com/webtor-io/magnet2torrent/proto"
+	"github.com/webtor-io/torrent-store/links"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 const (
-	linkDoorsFlag = "link-doors"
+	linkDoorsFlag      = "link-doors"
+	linkMediaDoorsFlag = "link-media-doors"
 
 	// maxLinkLen bounds a body read as a web address; a longer one is parsed
 	// as a .torrent, as every body was before links.
@@ -43,7 +44,23 @@ const (
 	linkRatePrefix    = "rl:restapi:link"
 
 	linkKindTorrent = "torrent"
+	linkKindMedia   = "media" // a media file, and the refusals that are about one
 	linkDoorOther   = "other" // the door label of a domain claim no door matched
+
+	// Outcomes of a media file: the store's answer to PushLink, or what the
+	// descriptor stored under the same ID says (AlreadyExists).
+	outcomeCreated          = "created"
+	outcomeExisting         = "existing"
+	outcomeExistingMismatch = "existing_mismatch" // the same content stored under another name
+	outcomeFPMismatch       = "fp_mismatch"       // other content under the ID: answered link_changed
+
+	// repeat, the label of created, existing and existing_mismatch: whether
+	// the file was inserted before, and by whom. unknown until it is counted
+	// (Task 7 of the plan); every other outcome has "".
+	repeatFirst   = "first"
+	repeatSelf    = "self"
+	repeatOther   = "other"
+	repeatUnknown = "unknown"
 
 	// reasonProbeBusy is magnet2torrent's ErrorInfo reason when all its Probe slots are taken.
 	reasonProbeBusy = "probe_busy"
@@ -62,6 +79,11 @@ const (
 	codeLinkDoor      = "link_door"
 	codeLinkRate      = "link_rate"
 	codeLinkBusy      = "link_busy"
+	codeLinkNoRange   = "link_norange"
+	codeLinkType      = "link_type"
+	codeLinkChanged   = "link_changed"
+	codeLinkBlocked   = "link_blocked"
+	codeLinkGone      = "link_gone"
 )
 
 // linkTexts are the ErrorResponse.Error of the link codes: English, never the address.
@@ -80,6 +102,11 @@ var linkTexts = map[string]string{
 	codeLinkDoor:      "web links are off on this server",
 	codeLinkRate:      "too many links in a row: wait a minute; magnets are not limited",
 	codeLinkBusy:      "busy: try again in a minute",
+	codeLinkNoRange:   "the server of this file gives no ranges, length or version, so it cannot be played from there",
+	codeLinkType:      "this file is neither video nor audio",
+	codeLinkChanged:   "the file at this address has changed: open its new version",
+	codeLinkBlocked:   "this link is blocked",
+	codeLinkGone:      "the site no longer serves this file",
 }
 
 // linkRefusals are the codes of magnet2torrent's refusal classes: class c is
@@ -87,6 +114,7 @@ var linkTexts = map[string]string{
 var linkRefusals = map[string]bool{
 	codeLinkNone: true, codeLinkListing: true, codeLinkProtected: true, codeLinkRefused: true, codeLinkTimeout: true,
 	codeLinkLocal: true, codeLinkCloud: true, codeLinkPlatform: true, codeLinkFile: true, codeLinkSigned: true,
+	codeLinkNoRange: true, codeLinkType: true,
 }
 
 var (
@@ -107,11 +135,14 @@ func linkError(status int, code string) *apiError {
 type Links struct {
 	m2t   Magnet2TorrentGetter
 	doors map[string]bool // domain claims let in, lower case
+	// mediaDoors are the doors whose callers may open a media file, lower case.
+	mediaDoors map[string]bool
 	// probes shares one Probe between the requests for an address and pick,
 	// and keeps its answer for a minute. Only the answer: what is stored
 	// from it is stored per request, for that caller.
-	probes  *lazymap.LazyMap[*m2tp.ProbeReply]
-	noProbe sync.Once // the warning about a magnet2torrent without Probe
+	probes     *lazymap.LazyMap[*m2tp.ProbeReply]
+	noProbe    sync.Once // the warning about a magnet2torrent without Probe
+	noPushLink sync.Once // the warning about a torrent-store without PushLink
 	// limit is the bucket of insertions by address: this process's until
 	// WithRedis puts it in Redis for every replica.
 	limit *RateLimiter
@@ -122,35 +153,56 @@ func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
 		Name:   linkDoorsFlag,
 		Usage:  "domain claims (X-Token) whose callers may post a web address to POST /resource/, comma-separated; empty turns links off",
 		EnvVar: "LINK_DOORS",
+	}, cli.StringFlag{
+		Name:   linkMediaDoorsFlag,
+		Usage:  "of the link doors, those whose callers may open a direct link to a video or audio file, comma-separated; empty turns media files off",
+		EnvVar: "LINK_MEDIA_DOORS",
 	})
 }
 
+// splitDoors is a comma-separated list of doors, in lower case, blanks dropped.
+func splitDoors(s string) []string {
+	var doors []string
+	for _, d := range strings.Split(s, ",") {
+		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
+			doors = append(doors, d)
+		}
+	}
+	return doors
+}
+
 // NewLinks is nil, links off, without magnet2torrent or without doors; it
-// says which at start.
+// says which at start, and with links on whether media files are.
 func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
 	if c.String(magnet2torrentHostFlag) == "" {
 		log.Info("links: off, MAGNET2TORRENT_SERVICE_HOST is not set")
 		return nil
 	}
-	var doors []string
-	for _, d := range strings.Split(c.String(linkDoorsFlag), ",") {
-		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
-			doors = append(doors, d)
-		}
-	}
+	doors := splitDoors(c.String(linkDoorsFlag))
 	if len(doors) == 0 {
 		log.Info("links: off, LINK_DOORS is empty")
 		return nil
 	}
 	log.Infof("links: on, LINK_DOORS=%s", strings.Join(doors, ","))
-	return newLinks(m2t, doors)
+	media := splitDoors(c.String(linkMediaDoorsFlag))
+	if len(media) == 0 {
+		log.Info("link media: off, LINK_MEDIA_DOORS is empty")
+	} else {
+		log.Infof("link media: on, LINK_MEDIA_DOORS=%s", strings.Join(media, ","))
+	}
+	l := newLinks(m2t, doors)
+	for _, d := range media {
+		l.mediaDoors[d] = true
+	}
+	return l
 }
 
-// newLinks takes doors in lower case.
+// newLinks takes doors in lower case; no media door is open.
 func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 	l := &Links{
-		m2t:   m2t,
-		doors: map[string]bool{},
+		m2t:        m2t,
+		doors:      map[string]bool{},
+		mediaDoors: map[string]bool{},
 		probes: lazymap.New[*m2tp.ProbeReply](&lazymap.Config{
 			Concurrency: 10,
 			Expire:      60 * time.Second,
@@ -162,13 +214,21 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 		l.doors[d] = true
 	}
 	// Every series at 0 from the start: increase() reads a series' first
-	// sample as its baseline.
+	// sample as its baseline. Both kinds take every outcome: a torrent is
+	// never created, and its series stay at 0.
 	for _, door := range append([]string{linkDoorOther}, doors...) {
-		for _, outcome := range []string{outcomeOK, outcomeRefused, outcomeCanceled, outcomeError} {
-			linkInsertTotal.WithLabelValues(linkKindTorrent, outcome, door)
-		}
-		for code := range linkTexts {
-			linkInsertTotal.WithLabelValues(linkKindTorrent, code, door)
+		for _, kind := range []string{linkKindTorrent, linkKindMedia} {
+			for _, outcome := range []string{outcomeOK, outcomeRefused, outcomeCanceled, outcomeError, outcomeFPMismatch} {
+				linkInsertTotal.WithLabelValues(kind, outcome, door, "")
+			}
+			for code := range linkTexts {
+				linkInsertTotal.WithLabelValues(kind, code, door, "")
+			}
+			for _, outcome := range []string{outcomeCreated, outcomeExisting, outcomeExistingMismatch} {
+				for _, repeat := range []string{repeatFirst, repeatSelf, repeatOther, repeatUnknown} {
+					linkInsertTotal.WithLabelValues(kind, outcome, door, repeat)
+				}
+			}
 		}
 	}
 	return l
@@ -205,11 +265,20 @@ func isLinkBody(b []byte) bool {
 	return len(b) <= maxLinkLen && (bytes.HasPrefix(head, []byte("http://")) || bytes.HasPrefix(head, []byte("https://")))
 }
 
-// probe is magnet2torrent's answer for rawURL and pick, shared by the
-// requests for them.
-func (l *Links) probe(rawURL, pick string) (*m2tp.ProbeReply, error) {
-	sum := sha1.Sum([]byte(rawURL))
-	return l.probes.Get(hex.EncodeToString(sum[:])+"/"+pick, func() (*m2tp.ProbeReply, error) {
+// linkProbeKey is the probe map's key of a normalized address and pick. A
+// media answer is kept apart: a door without media must not be given one.
+func linkProbeKey(norm, pick string, media bool) string {
+	sum := sha1.Sum([]byte(norm))
+	key := hex.EncodeToString(sum[:]) + "/" + pick
+	if media {
+		key += "/media"
+	}
+	return key
+}
+
+// probe is magnet2torrent's answer to in, shared by the requests for key.
+func (l *Links) probe(key string, in *m2tp.ProbeRequest) (*m2tp.ProbeReply, error) {
+	return l.probes.Get(key, func() (*m2tp.ProbeReply, error) {
 		cl, err := l.m2t.Get()
 		if err != nil {
 			return nil, err
@@ -218,7 +287,7 @@ func (l *Links) probe(rawURL, pick string) (*m2tp.ProbeReply, error) {
 		// when the request that started it goes away.
 		ctx, cancel := context.WithTimeout(context.Background(), linkProbeTimeout)
 		defer cancel()
-		return cl.Probe(ctx, &m2tp.ProbeRequest{Url: rawURL, Pick: pick})
+		return cl.Probe(ctx, in)
 	})
 }
 
@@ -248,15 +317,28 @@ func (l *Links) probeError(err error) error {
 	return errors.WithMessagef(errLinkUpstream, "Probe %s", status.Code(err))
 }
 
+// linkNote is what postLink counts beyond the answer: the kind, the outcome
+// when the answer does not say it (outcome "": linkOutcome of the error) and
+// the source key of a media file. link_changed is counted as fp_mismatch, so
+// its own series stays at 0.
+type linkNote struct{ kind, outcome, sk string }
+
 // postLink answers a web address posted to /resource/ and counts it.
 func (s *Web) postLink(g *gin.Context, body string, cl callerClaims) {
 	door := strings.ToLower(cl.Domain)
-	open := s.links.doors[door]
-	if !open {
+	if !s.links.doors[door] {
 		door = linkDoorOther
 	}
-	rr, err := s.openLink(g, body, cl, open)
-	linkInsertTotal.WithLabelValues(linkKindTorrent, linkOutcome(err), door).Inc()
+	note := &linkNote{kind: linkKindTorrent}
+	rr, err := s.openLink(g, body, cl, note)
+	outcome, repeat := note.outcome, ""
+	if outcome == "" {
+		outcome = linkOutcome(err)
+	}
+	if outcome == outcomeCreated || outcome == outcomeExisting || outcome == outcomeExistingMismatch {
+		repeat = repeatUnknown
+	}
+	linkInsertTotal.WithLabelValues(note.kind, outcome, door, repeat).Inc()
 	if err != nil {
 		g.Error(err)
 		return
@@ -264,15 +346,17 @@ func (s *Web) postLink(g *gin.Context, body string, cl callerClaims) {
 	g.PureJSON(http.StatusOK, rr)
 }
 
-func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, open bool) (*ResourceResponse, error) {
-	u, err := url.Parse(body)
-	if err != nil || u.Hostname() == "" {
+// openLink opens body, a web address. Probe gets it normalized: one file
+// pasted in two spellings is one probe and one ID.
+func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+	norm, err := links.Normalize(body)
+	if errors.Is(err, links.ErrSigned) {
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkSigned)
+	} else if err != nil { // ErrAddress: no host, or a host no URL can carry
 		return nil, errLinkParse
 	}
-	if u.User != nil {
-		return nil, linkError(http.StatusUnprocessableEntity, codeLinkSigned)
-	}
-	if !open { // without X-Token the claim is empty: closed as well
+	door := strings.ToLower(cl.Domain)
+	if !s.links.doors[door] { // without X-Token the claim is empty: closed as well
 		return nil, linkError(http.StatusForbidden, codeLinkDoor)
 	}
 	pick := strings.ToLower(g.Query("pick"))
@@ -286,14 +370,20 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, open bool) 
 		e.RetryAfter = max(1, int(math.Ceil(d.Seconds())))
 		return nil, e
 	}
-	// url.Parse has put the scheme in lower case.
-	rep, err := s.links.probe(u.String(), pick)
+	media := s.links.mediaDoors[door]
+	rep, err := s.links.probe(linkProbeKey(norm, pick, media), &m2tp.ProbeRequest{Url: norm, Pick: pick, Media: media})
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
 	}
 	if err != nil {
 		return nil, s.links.probeError(err)
 	}
+	return s.answerProbe(g, norm, media, rep, cl, note)
+}
+
+// answerProbe is what Probe's answer for norm opens: a torrent is stored as a
+// posted one, a media file as a descriptor when the caller's door takes media.
+func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.ProbeReply, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
 	var b []byte
 	switch res := rep.GetResult().(type) {
 	case *m2tp.ProbeReply_Torrent:
@@ -306,12 +396,19 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, open bool) 
 			e.Candidates = append(e.Candidates, LinkCandidate{Name: c.GetName(), Size: c.GetSize(), InfoHash: c.GetInfohash()})
 		}
 		return nil, e
-	case *m2tp.ProbeReply_Media: // no media door in E1
-		return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
+	case *m2tp.ProbeReply_Media:
+		note.kind = linkKindMedia
+		if !media { // the caller's door takes no media: nothing is stored, whatever m2t sent
+			return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
+		}
+		return s.storeLink(g, norm, res.Media, cl, note)
 	case *m2tp.ProbeReply_Refusal:
 		code := "link_" + res.Refusal.GetClass()
 		if !linkRefusals[code] {
 			code = codeLinkRefused
+		}
+		if code == codeLinkFile || code == codeLinkNoRange || code == codeLinkType {
+			note.kind = linkKindMedia
 		}
 		return nil, linkError(http.StatusUnprocessableEntity, code)
 	default: // no result: not a magnet2torrent this version speaks to

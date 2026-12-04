@@ -163,6 +163,7 @@ func TestGRPCOutcome(t *testing.T) {
 		{"internal", status.Error(codes.Internal, "boom"), outcomeError},
 		{"store refusal", infoErr(codes.PermissionDenied, "torrent-store", "no_record"), outcomeRefused},
 		{"m2t refusal", infoErr(codes.FailedPrecondition, "magnet2torrent", "private_magnet"), outcomeRefused},
+		{"already exists", status.Error(codes.AlreadyExists, "link"), outcomeRefused},
 		{"bare context deadline", context.DeadlineExceeded, outcomeTimeout},
 		{"bare context canceled", context.Canceled, outcomeCanceled},
 		{"plain error", errors.New("dial failed"), outcomeError},

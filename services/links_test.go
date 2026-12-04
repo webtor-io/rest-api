@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"net"
 	"net/http"
@@ -95,7 +96,7 @@ func assertNoProbe(t *testing.T, m *Magnet2TorrentMock) {
 }
 
 func linkInserts(outcome, door string) prometheus.Counter {
-	return linkInsertTotal.WithLabelValues(linkKindTorrent, outcome, door)
+	return linkInsertTotal.WithLabelValues(linkKindTorrent, outcome, door, "")
 }
 
 // Without links a web address is what it was before them: a body that is not a torrent.
@@ -109,8 +110,31 @@ func TestLinksOffKeepsOldRefusal(t *testing.T) {
 	assertNoProbe(t, m)
 }
 
+// linksFromEnv runs NewLinks with m2t and, of the link variables, only env
+// set; it returns the Links and what was logged.
+func linksFromEnv(t *testing.T, env map[string]string, m2t Magnet2TorrentGetter) (*Links, []*log.Entry) {
+	t.Helper()
+	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+	discardLog(t)
+	hook := test.NewGlobal()
+	var l *Links
+	app := cli.NewApp()
+	app.Flags = RegisterLinkFlags(RegisterMagnet2TorrentFlags(nil))
+	app.Action = func(ctx *cli.Context) error {
+		l = NewLinks(ctx, m2t)
+		return nil
+	}
+	require.NoError(t, app.Run([]string{"rest-api"}))
+	return l, hook.AllEntries()
+}
+
 func TestNewLinksStartupLines(t *testing.T) {
-	vars := []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS"}
 	for _, c := range []struct {
 		name  string
 		env   map[string]string
@@ -124,26 +148,10 @@ func TestNewLinksStartupLines(t *testing.T) {
 			"links: on, LINK_DOORS=webtor.io,rapidapi.com", map[string]bool{"webtor.io": true, "rapidapi.com": true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			for _, k := range vars {
-				t.Setenv(k, "")
-				_ = os.Unsetenv(k)
-			}
-			for k, v := range c.env {
-				t.Setenv(k, v)
-			}
-			discardLog(t)
-			hook := test.NewGlobal()
 			m2t := NewMagnet2TorrentMock()
-			var l *Links
-			app := cli.NewApp()
-			app.Flags = RegisterLinkFlags(RegisterMagnet2TorrentFlags(nil))
-			app.Action = func(ctx *cli.Context) error {
-				l = NewLinks(ctx, m2t)
-				return nil
-			}
-			require.NoError(t, app.Run([]string{"rest-api"}))
+			l, entries := linksFromEnv(t, c.env, m2t)
 			var lines []string
-			for _, e := range hook.AllEntries() {
+			for _, e := range entries {
 				if strings.HasPrefix(e.Message, "links:") {
 					assert.Equal(t, log.InfoLevel, e.Level)
 					lines = append(lines, e.Message)
@@ -201,6 +209,7 @@ func TestLinkOutcomes(t *testing.T) {
 		body       string // JSONEq for a refusal; a substring for 200
 		outcome    string
 		retryAfter string
+		kind       string // "": torrent
 	}
 	rows := []row{
 		{name: "torrent", rep: torrentReply, status: 200, body: `"id":"` + sintelID + `"`, outcome: "ok"},
@@ -215,7 +224,7 @@ func TestLinkOutcomes(t *testing.T) {
 				`{"name":"B","size":0,"infohash":"` + strings.Repeat("b", 40) + `"},` +
 				`{"name":"C","size":9,"infohash":"` + strings.Repeat("c", 40) + `"}]}`},
 		{name: "media", rep: &m2tp.ProbeReply{Result: &m2tp.ProbeReply_Media{Media: &m2tp.ProbeMedia{Size: 1 << 30}}}, status: 422, outcome: "link_file",
-			body: `{"error":"this links to a file, not to a torrent","code":"link_file"}`},
+			body: `{"error":"this links to a file, not to a torrent","code":"link_file"}`, kind: "media"},
 		{name: "unknown class", rep: refusalReply("brand-new"), status: 422, outcome: "link_refused",
 			body: `{"error":"the site refused: pages behind a sign-in are not opened, upload the .torrent file","code":"link_refused"}`},
 		{name: "deadline", err: status.Error(codes.DeadlineExceeded, ""), status: 422, outcome: "link_timeout",
@@ -242,9 +251,15 @@ func TestLinkOutcomes(t *testing.T) {
 		{"platform", "links to video services are not opened"},
 		{"file", "this links to a file, not to a torrent"},
 		{"signed", "links carrying credentials or signatures are not accepted"},
+		{"norange", "the server of this file gives no ranges, length or version, so it cannot be played from there"},
+		{"type", "this file is neither video nor audio"},
 	} {
-		rows = append(rows, row{name: "class " + c.class, rep: refusalReply(c.class), status: 422, outcome: "link_" + c.class,
-			body: `{"error":"` + c.msg + `","code":"link_` + c.class + `"}`})
+		r := row{name: "class " + c.class, rep: refusalReply(c.class), status: 422, outcome: "link_" + c.class,
+			body: `{"error":"` + c.msg + `","code":"link_` + c.class + `"}`}
+		if c.class == "file" || c.class == "norange" || c.class == "type" {
+			r.kind = "media"
+		}
+		rows = append(rows, r)
 	}
 	for _, c := range rows {
 		t.Run(c.name, func(t *testing.T) {
@@ -253,7 +268,7 @@ func TestLinkOutcomes(t *testing.T) {
 			h, _, ts := linkWeb(t, m, "webtor.io")
 			ts.On("Touch", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.NotFound, "not found")).Maybe()
 			ts.On("Push", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushReply{}, nil).Maybe()
-			inserts := linkInserts(c.outcome, "webtor.io")
+			inserts := linkInsertTotal.WithLabelValues(cmp.Or(c.kind, "torrent"), c.outcome, "webtor.io", "")
 			before := counter(t, inserts)
 			rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "https://example.org/t/1")
 			require.Equal(t, c.status, rec.Code, rec.Body.String())
@@ -308,7 +323,7 @@ func TestLinkBodyAsPasted(t *testing.T) {
 	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "  HTTPS://Example.org/t/1\n")
 	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
 	m.m.AssertCalled(t, "Probe", mock.Anything, mock.MatchedBy(func(in *m2tp.ProbeRequest) bool {
-		return in.GetUrl() == "https://Example.org/t/1" && in.GetPick() == ""
+		return in.GetUrl() == "https://example.org/t/1" && in.GetPick() == ""
 	}), mock.Anything)
 }
 
@@ -490,7 +505,8 @@ func TestLinkWithoutProbeIsDoor(t *testing.T) {
 	assert.EqualValues(t, 2, counter(t, errs)-before)
 }
 
-// linkSeries lists the outcomes of the restapi_link_insert_total series of door.
+// linkSeries lists the torrent series of restapi_link_insert_total of door:
+// the outcome, and "/" and the repeat when it has one.
 func linkSeries(t *testing.T, door string) []string {
 	t.Helper()
 	mfs, err := prometheus.DefaultGatherer.Gather()
@@ -507,7 +523,11 @@ func linkSeries(t *testing.T, door string) []string {
 			}
 			if l["door"] == door && l["kind"] == "torrent" {
 				assert.Zero(t, m.GetCounter().GetValue())
-				outcomes = append(outcomes, l["outcome"])
+				s := l["outcome"]
+				if l["repeat"] != "" {
+					s += "/" + l["repeat"]
+				}
+				outcomes = append(outcomes, s)
 			}
 		}
 	}
@@ -520,9 +540,13 @@ func TestLinkInsertMetric(t *testing.T) {
 	assert.Empty(t, linkSeries(t, door))
 	m := probing(refusalReply("none"), nil)
 	h, _, _ := linkWeb(t, m, "webtor.io", door)
-	assert.ElementsMatch(t, []string{"ok", "refused", "canceled", "error",
+	assert.ElementsMatch(t, []string{"ok", "refused", "canceled", "error", "fp_mismatch",
+		"created/first", "created/self", "created/other", "created/unknown",
+		"existing/first", "existing/self", "existing/other", "existing/unknown",
+		"existing_mismatch/first", "existing_mismatch/self", "existing_mismatch/other", "existing_mismatch/unknown",
 		"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
-		"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy"}, linkSeries(t, door))
+		"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
+		"link_norange", "link_type", "link_changed", "link_blocked", "link_gone"}, linkSeries(t, door))
 
 	none, closed := linkInserts("link_none", "webtor.io"), linkInserts("link_door", "other")
 	noneBefore, closedBefore := counter(t, none), counter(t, closed)
