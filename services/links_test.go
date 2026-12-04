@@ -443,6 +443,22 @@ func TestLinkNoAddressInAnswerOrLog(t *testing.T) {
 	}
 }
 
+// A failed Probe is logged with its gRPC code: a reply magnet2torrent could
+// not marshal (Internal) is told from a pod that is gone (Unavailable).
+func TestLinkUpstreamCodeLogged(t *testing.T) {
+	h, _, _ := linkWeb(t, probing(nil, status.Error(codes.Internal, "grpc: error while marshaling")), "webtor.io")
+	hook := test.NewGlobal()
+	defer hook.Reset()
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "https://example.org/t/1")
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"error":"magnet2torrent unavailable"}`, rec.Body.String())
+	var msgs []string
+	for _, e := range hook.AllEntries() {
+		msgs = append(msgs, e.Message)
+	}
+	assert.Contains(t, msgs, "Probe Internal: magnet2torrent unavailable")
+}
+
 // A magnet2torrent that predates Probe: links are off, not a 503 that wakes
 // RestAPIServerErrors, and said once a process.
 func TestLinkWithoutProbeIsDoor(t *testing.T) {

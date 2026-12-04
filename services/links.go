@@ -243,7 +243,9 @@ func (l *Links) probeError(err error) error {
 	case codes.DeadlineExceeded:
 		return linkError(http.StatusUnprocessableEntity, codeLinkTimeout)
 	}
-	return errLinkUpstream
+	// The code for the log, not the message: nothing says it leaves the
+	// address out. The client still gets errLinkUpstream's text.
+	return errors.WithMessagef(errLinkUpstream, "Probe %s", status.Code(err))
 }
 
 // postLink answers a web address posted to /resource/ and counts it.
