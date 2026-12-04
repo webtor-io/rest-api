@@ -19,7 +19,7 @@ require (
 	github.com/urfave/cli v1.22.17
 	github.com/webtor-io/common-services v0.0.0-20260323152956-4a4e97f013f7
 	github.com/webtor-io/lazymap v0.0.0-20261021184726-55fd9cba3e7a
-	github.com/webtor-io/magnet2torrent v1.0.1-0.20261114125219-733d1efe207c
+	github.com/webtor-io/magnet2torrent v1.0.1-0.20261204184550-545aff747b77
 	github.com/webtor-io/torrent-store v1.1.0
 	golang.org/x/text v0.42.0
 	golang.org/x/time v0.14.0
