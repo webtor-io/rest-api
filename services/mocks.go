@@ -51,6 +51,23 @@ func (s *TorrentStoreClientMock) DeletePrivateRecordsByUser(ctx context.Context,
 	r, _ := args.Get(0).(*tsp.DeletePrivateRecordsReply)
 	return r, args.Error(1)
 }
+func (s *TorrentStoreClientMock) PushLink(ctx context.Context, in *tsp.PushLinkRequest, opts ...grpc.CallOption) (*tsp.PushLinkReply, error) {
+	args := s.Called(ctx, in, opts)
+	r, _ := args.Get(0).(*tsp.PushLinkReply)
+	return r, args.Error(1)
+}
+func (s *TorrentStoreClientMock) PullLink(ctx context.Context, in *tsp.PullLinkRequest, opts ...grpc.CallOption) (*tsp.PullLinkReply, error) {
+	args := s.Called(ctx, in, opts)
+	r, _ := args.Get(0).(*tsp.PullLinkReply)
+	return r, args.Error(1)
+}
+func (s *TorrentStoreClientMock) LookupLinks(ctx context.Context, in *tsp.LookupLinksRequest, opts ...grpc.CallOption) (*tsp.LookupLinksReply, error) {
+	args := s.Called(ctx, in, opts)
+	r, _ := args.Get(0).(*tsp.LookupLinksReply)
+	return r, args.Error(1)
+}
+
+var _ tsp.TorrentStoreClient = (*TorrentStoreClientMock)(nil)
 
 type TorrentStoreMock struct {
 	m *TorrentStoreClientMock
