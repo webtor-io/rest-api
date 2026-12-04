@@ -13,10 +13,11 @@ import (
 // with its own status, code and reason, ahead of the keyword match.
 type apiError struct {
 	Status     int
-	Code       string // ErrorResponse.Code
-	Reason     string // ErrorResponse.Reason
-	Msg        string // ErrorResponse.Error: English, no URL, no key
-	RetryAfter int    // seconds; 0 = no Retry-After header
+	Code       string          // ErrorResponse.Code
+	Reason     string          // ErrorResponse.Reason
+	Msg        string          // ErrorResponse.Error: English, no URL, no key
+	RetryAfter int             // seconds; 0 = no Retry-After header
+	Candidates []LinkCandidate // ErrorResponse.Candidates (link_several)
 }
 
 func (e *apiError) Error() string { return e.Msg }

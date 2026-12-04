@@ -29,6 +29,7 @@ func configureServe(c *cli.Command) {
 	c.Flags = s.RegisterWebFlags(c.Flags)
 	c.Flags = s.RegisterTorrentStoreFlags(c.Flags)
 	c.Flags = s.RegisterMagnet2TorrentFlags(c.Flags)
+	c.Flags = s.RegisterLinkFlags(c.Flags)
 	c.Flags = s.RegisterExportFlags(c.Flags)
 	c.Flags = s.RegisterNodesStatFlags(c.Flags)
 	c.Flags = s.RegisterVideoInfoServiceFlags(c.Flags)
@@ -91,6 +92,9 @@ func serve(c *cli.Context) error {
 	m2t := s.NewMagnet2Torrent(c)
 	defer m2t.Close()
 
+	// Setting Links (nil: off)
+	lk := s.NewLinks(c, m2t)
+
 	// Setting ResourceMap
 	rm := s.NewResourceMap(ts, m2t, s.NewUploadManifest(c, httpCl))
 
@@ -150,7 +154,7 @@ func serve(c *cli.Context) error {
 	st := s.NewSpeedTest(c, ns)
 
 	// Setting Web
-	web := s.NewWeb(c, rm, li, ex, st)
+	web := s.NewWeb(c, rm, li, ex, st, lk)
 	if web != nil {
 		services = append(services, web)
 		defer web.Close()
