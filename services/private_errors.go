@@ -37,6 +37,9 @@ const (
 	reasonSignIn       = "sign_in"
 	reasonNoRecord     = "no_record"
 	reasonTokenInQuery = "token_in_query"
+	// reasonHostDenied is torrent-store's refusal of a web link whose source
+	// host is in LINK_DENY_HOSTS, from Files, PushLink and PullLink alike.
+	reasonHostDenied = "host_denied"
 
 	textPrivateTorrent = "private torrent: only a signed-in user who added it with their own tracker can play it"
 	textPrivateUpload  = "private upload: only the signed-in user who uploaded it can open it"
@@ -71,6 +74,9 @@ func fromStore(err error, upload bool) error {
 		return &apiError{Status: http.StatusForbidden, Code: codePrivateTorrent, Reason: reason, Msg: textPrivateTorrent}
 	case codePrivateMagnet:
 		return errPrivateMagnet
+	case reasonHostDenied:
+		// A switch, not a ban: LINK_DENY_HOSTS=* turns every link off.
+		return linkError(http.StatusForbidden, codeLinkDoor)
 	}
 	// No ErrorInfo, or a reason this version does not know: as before
 	// private records. PermissionDenied is a ban or the stoplist, and the

@@ -22,6 +22,7 @@ import (
 	"github.com/webtor-io/lazymap"
 	"github.com/webtor-io/rest-api/docs"
 	"github.com/webtor-io/rest-api/services/uploads"
+	"github.com/webtor-io/torrent-store/links"
 )
 
 // @title           Webtor API
@@ -162,7 +163,14 @@ func (s *Web) postResource(g *gin.Context) {
 		g.Error(err)
 		return
 	}
-	rr, err := s.storeParsed(g, r, bb, cl)
+	var rr *ResourceResponse
+	if r.Type == ResourceTypeSha1 && links.Is(r.ID) {
+		// Read as GET reads it, never Touched or Pulled: the store refuses a
+		// torrent Pull of a link ID (link_class).
+		rr, err = s.manifestResponse(g, r.ID)
+	} else {
+		rr, err = s.storeParsed(g, r, bb, cl)
+	}
 	if err != nil {
 		g.Error(err)
 		return
@@ -238,31 +246,40 @@ func (s *Web) getResource(g *gin.Context) {
 		s.getTorrent(g)
 		return
 	}
-	// Serve from the lightweight manifest (Files RPC) instead of pulling and
-	// parsing the whole .torrent: this endpoint only needs id/name/structure.
-	// The magnet is synthesized from the infohash — the torrent is already in
-	// the store, so a trackerless magnet resolves fine for webtor. An upload
-	// has no magnet: there is no swarm to resolve it from.
-	r, err := s.rm.GetManifest(g.Request.Context(), strings.ToLower(id))
+	rr, err := s.manifestResponse(g, strings.ToLower(id))
 	if err != nil {
 		g.Error(err)
 		return
 	}
+	g.PureJSON(http.StatusOK, rr)
+}
+
+// manifestResponse is what GET /resource/<id> answers, read from the
+// lightweight manifest (Files RPC) instead of pulling and parsing the whole
+// .torrent: only id/name/structure are needed. The magnet is synthesized from
+// the infohash — the torrent is already in the store, so a trackerless magnet
+// resolves fine for webtor. An upload and a web link have no magnet: there is
+// no swarm to resolve them from.
+func (s *Web) manifestResponse(g *gin.Context, id string) (*ResourceResponse, error) {
+	r, err := s.rm.GetManifest(g.Request.Context(), id)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := s.privateAllowed(g, r, routeResource); err != nil {
-		g.Error(err)
-		return
+		return nil, err
 	}
 	rr := &ResourceResponse{
 		ID:       r.ID,
 		Name:     r.Name,
 		Private:  r.Private,
 		Reserved: r.Reserved,
+		Link:     r.Link,
 	}
-	if !uploads.HomeHosted(r.ID) {
+	if !uploads.HomeHosted(r.ID) && !links.Is(r.ID) {
 		rr.MagnetURI = magnetFromInfoHash(r.ID, r.Name)
 	}
 	s.fillResourceStructure(rr, r)
-	g.PureJSON(http.StatusOK, rr)
+	return rr, nil
 }
 
 // fillResourceStructure sets MultiFile and, for single-file-mode torrents
@@ -294,6 +311,10 @@ func magnetFromInfoHash(id, name string) string {
 	return m
 }
 
+// errLinkNoTorrent answers the .torrent of a web link ID, unread: the store
+// would refuse a torrent Pull of it with a 403 that says nothing.
+var errLinkNoTorrent = &apiError{Status: http.StatusNotFound, Msg: "a web link has no .torrent file"}
+
 // @Summary Returns torrent for resource
 // @Description Receives id and returns torrent file (binary, Content-Type application/x-bittorrent) for resource.
 // @Description The .torrent of a private (BEP 27) torrent is served to internal callers only: 403 with code private_torrent_file.
@@ -311,6 +332,10 @@ func magnetFromInfoHash(id, name string) string {
 func (s *Web) getTorrent(g *gin.Context) {
 	id := g.Param("resource_id")
 	id = strings.TrimSuffix(id, ".torrent")
+	if links.Is(strings.ToLower(id)) {
+		g.Error(errLinkNoTorrent)
+		return
+	}
 	r, err := s.rm.Get(g.Request.Context(), []byte(id))
 	if err != nil {
 		g.Error(err)
