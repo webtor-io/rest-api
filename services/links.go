@@ -58,8 +58,9 @@ const (
 	outcomeFPMismatch       = "fp_mismatch"       // other content under the ID: answered link_changed, on link:<ID> link_norange
 
 	// repeat, the label of created, existing and existing_mismatch: whether
-	// the file was inserted before, and by whom. unknown until it is counted
-	// (Task 7 of the plan); every other outcome has "".
+	// the file was inserted before, and by whom. unknown when it cannot be
+	// told: no Redis, an empty EXPORT_API_SECRET, or a Redis error or timeout.
+	// Every other outcome has "".
 	repeatFirst   = "first"
 	repeatSelf    = "self"
 	repeatOther   = "other"

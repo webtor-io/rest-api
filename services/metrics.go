@@ -127,13 +127,14 @@ var (
 	// 4xx: a ban, the stoplist, private_*, a malformed address), canceled
 	// (408: the client left) or error (5xx); door is the LINK_DOORS entry the
 	// caller's domain claim matched, other when none did; repeat is first,
-	// self, other or unknown for created, existing and existing_mismatch, ""
+	// self, other or unknown (no Redis, an empty EXPORT_API_SECRET, or a
+	// Redis error or timeout) for created, existing and existing_mismatch, ""
 	// for the rest. Series are created at 0 by newLinks.
 	linkInsertTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricsNamespace,
 		Subsystem: "link",
 		Name:      "insert_total",
-		Help:      "Web addresses posted to POST /resource/, by kind, outcome, door and repeat.",
+		Help:      "Web addresses posted to POST /resource/, by kind, outcome, door and repeat; repeat is unknown without Redis, with an empty EXPORT_API_SECRET, or on a Redis error or timeout.",
 	}, []string{"kind", "outcome", "door", "repeat"})
 )
 
