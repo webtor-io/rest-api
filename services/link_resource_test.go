@@ -78,11 +78,11 @@ func TestLinkTorrentFileNotFound(t *testing.T) {
 func TestTorrentResourceKeepsMagnet(t *testing.T) {
 	h, _, ts, _ := newPrivateWeb(t)
 	public := false
-	ts.On("Files", mock.Anything, filesOf(sintelID), mock.Anything).Return(&tsp.FilesReply{Name: "Sintel", Private: &public,
-		Files: []*tsp.FileInfo{{Path: []string{"Sintel", "Sintel.mp4"}, Length: 129241752}}}, nil)
-	rec := send(t, h, "GET", "/resource/"+sintelID, "", nil)
+	ts.On("Files", mock.Anything, filesOf(torrentID), mock.Anything).Return(&tsp.FilesReply{Name: "Movie", Private: &public,
+		Files: []*tsp.FileInfo{{Path: []string{"Movie", "Movie.mp4"}, Length: 129241752}}}, nil)
+	rec := send(t, h, "GET", "/resource/"+torrentID, "", nil)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assert.Contains(t, rec.Body.String(), `"magnet_uri":"magnet:?xt=urn:btih:`+sintelID)
+	assert.Contains(t, rec.Body.String(), `"magnet_uri":"magnet:?xt=urn:btih:`+torrentID)
 	assert.NotContains(t, rec.Body.String(), `"link"`)
 }
 
@@ -126,8 +126,8 @@ func TestLinkManifestMinute(t *testing.T) {
 	ts, _ := resourceMapMocks(rm)
 	public := false
 	ts.On("Files", mock.Anything, filesOf(linkTestID), mock.Anything).Return(linkFiles("b.mp4", 734003200), nil)
-	ts.On("Files", mock.Anything, filesOf(sintelID), mock.Anything).Return(&tsp.FilesReply{Name: "Sintel", Private: &public,
-		Files: []*tsp.FileInfo{{Path: []string{"Sintel", "Sintel.mp4"}, Length: 129241752}}}, nil)
+	ts.On("Files", mock.Anything, filesOf(torrentID), mock.Anything).Return(&tsp.FilesReply{Name: "Movie", Private: &public,
+		Files: []*tsp.FileInfo{{Path: []string{"Movie", "Movie.mp4"}, Length: 129241752}}}, nil)
 	ctx := context.Background()
 
 	for range 2 {
@@ -142,11 +142,11 @@ func TestLinkManifestMinute(t *testing.T) {
 	require.NoError(t, err)
 	ts.AssertNumberOfCalls(t, "Files", 2)
 
-	r, err := rm.GetManifest(ctx, sintelID)
+	r, err := rm.GetManifest(ctx, torrentID)
 	require.NoError(t, err)
 	assert.Nil(t, r.Link)
-	_, inTorrents := rm.manifests.Status(sintelID)
-	_, inLinks := rm.linkManifests.Status(sintelID)
+	_, inTorrents := rm.manifests.Status(torrentID)
+	_, inLinks := rm.linkManifests.Status(torrentID)
 	assert.True(t, inTorrents)
 	assert.False(t, inLinks)
 }

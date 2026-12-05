@@ -29,7 +29,7 @@ func TestExportLinkPath(t *testing.T) {
 	for _, c := range []struct{ id, prefix, want string }{
 		{linkTestID, "/", "/link/" + linkTestID + "/b.mp4"},
 		{linkTestID, "/torrent-http-proxy/", "/torrent-http-proxy/link/" + linkTestID + "/b.mp4"},
-		{sintelID, "/", "/" + sintelID + "/b.mp4"},
+		{torrentID, "/", "/" + torrentID + "/b.mp4"},
 		{nearMiss, "/", "/" + nearMiss + "/b.mp4"},
 	} {
 		ex, err := NewDownloadExporter(linkExportBuilder(t, c.prefix)).Export(&Resource{ID: c.id, Name: "b.mp4"}, file, stubParamGetter{})
@@ -48,7 +48,7 @@ func TestExportLinkDirectoryHasNoDownload(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, ex)
 
-	ex, err = NewDownloadExporter(ub).Export(&Resource{ID: sintelID, Name: "b.mp4"}, dir, stubParamGetter{})
+	ex, err = NewDownloadExporter(ub).Export(&Resource{ID: torrentID, Name: "b.mp4"}, dir, stubParamGetter{})
 	require.NoError(t, err)
 	require.NotNil(t, ex)
 	assert.Contains(t, ex.URL, "~arch/")

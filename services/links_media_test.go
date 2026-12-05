@@ -770,7 +770,7 @@ func TestLinkNewVersionRefusals(t *testing.T) {
 		door    string // its door label; "": webtor.io
 		pulled  bool   // PullLink is called
 	}{
-		{name: "torrent ID", body: "link:" + sintelID, status: 400, json: parseJSON, outcome: "refused"},
+		{name: "torrent ID", body: "link:" + torrentID, status: 400, json: parseJSON, outcome: "refused"},
 		{name: "not an ID", body: "link:xyz", status: 400, json: parseJSON, outcome: "refused"},
 		{name: "other door", domain: "other.example", status: 403, json: doorJSON, outcome: "link_door", door: "other"},
 		{name: "door without media", domain: "rapidapi.com", status: 422, json: linkFileJSON, outcome: "link_file", door: "rapidapi.com"},

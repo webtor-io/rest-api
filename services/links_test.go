@@ -31,7 +31,7 @@ import (
 	tsp "github.com/webtor-io/torrent-store/proto"
 )
 
-const sintelID = "08ada5a7a6183aae1e09d831df6748d566095a10"
+const torrentID = "08ada5a7a6183aae1e09d831df6748d566095a10"
 
 // linkWeb is production's router (w.routes) over a torrent-store mock and m2t,
 // links on for doors; as newPrivateWeb, whose resource map now resolves
@@ -212,8 +212,8 @@ func TestLinkOutcomes(t *testing.T) {
 		kind       string // "": torrent
 	}
 	rows := []row{
-		{name: "torrent", rep: torrentReply, status: 200, body: `"id":"` + sintelID + `"`, outcome: "ok"},
-		{name: "magnet", rep: magnetReply, status: 200, body: `"id":"` + sintelID + `"`, outcome: "ok"},
+		{name: "torrent", rep: torrentReply, status: 200, body: `"id":"` + torrentID + `"`, outcome: "ok"},
+		{name: "magnet", rep: magnetReply, status: 200, body: `"id":"` + torrentID + `"`, outcome: "ok"},
 		{name: "candidates", rep: &m2tp.ProbeReply{Result: &m2tp.ProbeReply_Candidates{Candidates: &m2tp.ProbeCandidates{Items: []*m2tp.ProbeCandidate{
 			{Name: "A", Size: 7, Infohash: strings.Repeat("a", 40)},
 			{Name: "B", Size: 0, Infohash: strings.Repeat("b", 40)},
