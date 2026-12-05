@@ -304,12 +304,17 @@ func linkRateKey(cl callerClaims) string {
 	return "ip:" + a.String()
 }
 
-// isLinkBody: b, blanks around it dropped, starts with http:// or https://
-// in any case and is at most maxLinkLen long.
+// linkIDPrefix starts a body that asks for the new version of a web link:
+// link:<resource_id>.
+const linkIDPrefix = "link:"
+
+// isLinkBody: b, blanks around it dropped, starts with http://, https:// or
+// link: in any case and is at most maxLinkLen long.
 func isLinkBody(b []byte) bool {
 	b = bytes.TrimSpace(b)
 	head := bytes.ToLower(b[:min(len(b), len("https://"))])
-	return len(b) <= maxLinkLen && (bytes.HasPrefix(head, []byte("http://")) || bytes.HasPrefix(head, []byte("https://")))
+	return len(b) <= maxLinkLen && (bytes.HasPrefix(head, []byte("http://")) || bytes.HasPrefix(head, []byte("https://")) ||
+		bytes.HasPrefix(head, []byte(linkIDPrefix)))
 }
 
 // linkProbeKey is the probe map's key of a normalized address and pick. A
@@ -393,31 +398,47 @@ func (s *Web) postLink(g *gin.Context, body string, cl callerClaims) {
 	g.PureJSON(http.StatusOK, rr)
 }
 
-// openLink opens body, a web address. Probe gets it normalized: one file
-// pasted in two spellings is one probe and one ID.
+// admit lets cl's request through its door and the limiter, and says whether
+// the door takes media files. fileOnly, a request that can only open a file
+// (link:<ID>), is refused link_file at a door without media. A request
+// refused here spends nothing; one admitted spends even when the map answers it.
+func (l *Links) admit(cl callerClaims, fileOnly bool) (media bool, err error) {
+	door := strings.ToLower(cl.Domain)
+	if !l.doors[door] { // without X-Token the claim is empty: closed as well
+		return false, linkError(http.StatusForbidden, codeLinkDoor)
+	}
+	media = l.mediaDoors[door]
+	if fileOnly && !media {
+		return false, linkError(http.StatusUnprocessableEntity, codeLinkFile)
+	}
+	if d, ok := l.limit.Take(linkRateKey(cl)); !ok {
+		e := linkError(http.StatusTooManyRequests, codeLinkRate)
+		e.RetryAfter = max(1, int(math.Ceil(d.Seconds())))
+		return false, e
+	}
+	return media, nil
+}
+
+// openLink opens body, a web address or link:<ID>. Probe gets the address
+// normalized: one file pasted in two spellings is one probe and one ID.
 func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+	if len(body) >= len(linkIDPrefix) && strings.EqualFold(body[:len(linkIDPrefix)], linkIDPrefix) {
+		return s.openNewVersion(g, body[len(linkIDPrefix):], cl, note)
+	}
 	norm, err := links.Normalize(body)
 	if errors.Is(err, links.ErrSigned) {
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkSigned)
 	} else if err != nil { // ErrAddress: no host, or a host no URL can carry
 		return nil, errLinkParse
 	}
-	door := strings.ToLower(cl.Domain)
-	if !s.links.doors[door] { // without X-Token the claim is empty: closed as well
-		return nil, linkError(http.StatusForbidden, codeLinkDoor)
-	}
 	pick := strings.ToLower(g.Query("pick"))
 	if pick != "" && (len(pick) != 40 || !sha1R.MatchString(pick)) {
 		return nil, errLinkPick
 	}
-	// After the door, before the map: a closed door spends nothing, a repeat
-	// of an address answered from the map does.
-	if d, ok := s.links.limit.Take(linkRateKey(cl)); !ok {
-		e := linkError(http.StatusTooManyRequests, codeLinkRate)
-		e.RetryAfter = max(1, int(math.Ceil(d.Seconds())))
-		return nil, e
+	media, err := s.links.admit(cl, false)
+	if err != nil {
+		return nil, err
 	}
-	media := s.links.mediaDoors[door]
 	rep, err := s.links.probe(linkProbeKey(norm, pick, media), &m2tp.ProbeRequest{Url: norm, Pick: pick, Media: media})
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
@@ -426,6 +447,45 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 		return nil, s.links.probeError(err)
 	}
 	return s.answerProbe(g, norm, media, rep, cl, note)
+}
+
+// openNewVersion answers link:<ID>, "open the new version": the source of
+// the file stored under ID is probed again, past the map's answer to its
+// address, and what it serves now is opened as a pasted address would be.
+// No record, or a source that answers none (404, 410 or a page without a
+// magnet), is link_gone: the file is no longer there. The address goes to
+// Probe and into the new version's descriptor only.
+func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+	note.kind = linkKindMedia
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !links.Is(id) {
+		return nil, errLinkParse
+	}
+	if _, err := s.links.admit(cl, true); err != nil {
+		return nil, err
+	}
+	d, err := s.rm.pullLink(g.Request.Context(), id)
+	if status.Code(err) == codes.NotFound {
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkGone)
+	} else if err != nil {
+		return nil, s.links.storeError(err)
+	}
+	if d.K != links.KindDirect {
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
+	}
+	// Keyed by the ID, not the address: within the minute the map keeps an
+	// insertion's answer, that answer is the version this request moves past.
+	rep, err := s.links.probe("r/"+id, &m2tp.ProbeRequest{Url: d.Src, Media: true})
+	if g.Request.Context().Err() != nil {
+		return nil, errLinkCanceled
+	}
+	if err != nil {
+		return nil, s.links.probeError(err)
+	}
+	if r, ok := rep.GetResult().(*m2tp.ProbeReply_Refusal); ok && r.Refusal.GetClass() == "none" {
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkGone)
+	}
+	return s.answerProbe(g, d.Src, true, rep, cl, note)
 }
 
 // answerProbe is what Probe's answer for norm opens: a torrent is stored as a

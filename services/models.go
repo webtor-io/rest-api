@@ -27,19 +27,28 @@ type ResourceResponse struct {
 	// Verified is "accepted" when a magnet's tracker accepted it and the
 	// record was created by this request; empty otherwise.
 	Verified string `json:"verified,omitempty"`
-	// Link is set for a web link resource only, which has no magnet.
+	// Link is set for a web link resource only (an ID starting with
+	// a71016d62482): what it tells of its source. Such a resource has no
+	// magnet_uri and no .torrent file.
 	Link *LinkInfo `json:"link,omitempty"`
 }
 
 // LinkInfo is what a web link resource tells of its source, never the
 // address: torrent-store's FilesReply.link. The JSON is web-ui's contract.
 type LinkInfo struct {
-	Kind   string `json:"kind"` // direct (stage 2)
-	Host   string `json:"host"`
-	FP     string `json:"fp"`
-	FPH    string `json:"fph"`
-	Secure bool   `json:"secure"`
-	Strong bool   `json:"strong"`
+	// Kind is direct: a video or audio file served by its address as is.
+	Kind string `json:"kind"`
+	// Host is the host name of the source.
+	Host string `json:"host"`
+	// FP is the content fingerprint, 64 hex: SHA-256 of the size and the
+	// first and last 64 KiB of the file.
+	FP string `json:"fp"`
+	// FPH is FP bound to the site of the source, 64 hex.
+	FPH string `json:"fph"`
+	// Secure is true when the source is read over https.
+	Secure bool `json:"secure"`
+	// Strong is true when a strong ETag pins the version, false when Last-Modified does.
+	Strong bool `json:"strong"`
 }
 
 type ErrorResponse struct {

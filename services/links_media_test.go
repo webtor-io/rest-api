@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -589,4 +590,248 @@ func TestLinkMediaRepeatMetric(t *testing.T) {
 		}
 	}
 	assert.True(t, found)
+}
+
+func TestIsLinkBody(t *testing.T) {
+	for body, want := range map[string]bool{
+		"link:" + linkTestID:      true,
+		"LINK:" + linkTestID:      true,
+		" link:x ":                true,
+		"https://example.org/t/1": true,
+		"linkage":                 false,
+		sintelMagnet:              false,
+	} {
+		assert.Equal(t, want, isLinkBody([]byte(body)), body)
+	}
+}
+
+// pullsDescriptor mocks PullLink(id) with the descriptor linkDescriptor makes of m at src.
+func pullsDescriptor(t *testing.T, ts *TorrentStoreClientMock, id, src string, m *m2tp.ProbeMedia) {
+	t.Helper()
+	d, did, err := linkDescriptor(src, m)
+	require.NoError(t, err)
+	require.Equal(t, id, did)
+	b, err := links.Encode(d)
+	require.NoError(t, err)
+	ts.On("PullLink", mock.Anything, mock.MatchedBy(func(in *tsp.PullLinkRequest) bool {
+		return in.GetId() == id
+	}), mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: b}, nil)
+}
+
+// newMediaReply is mediaReply after the source replaced the file: another ETag.
+func newMediaReply() *m2tp.ProbeReply {
+	rep := mediaReply()
+	rep.GetMedia().Etag = `"6000"`
+	return rep
+}
+
+// link:<ID> probes the source of the stored descriptor again and answers the
+// version it serves now.
+func TestLinkNewVersion(t *testing.T) {
+	old := mediaID(t, linkSrc, mediaReply().GetMedia())
+	newID := mediaID(t, linkSrc, newMediaReply().GetMedia())
+	require.NotEqual(t, old, newID)
+	tok := siteToken(t, "webtor.io", uidA, "")
+
+	t.Run("twice", func(t *testing.T) {
+		m := probing(newMediaReply(), nil)
+		h, _, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+		pullsDescriptor(t, ts, old, linkSrc, mediaReply().GetMedia())
+		stored(ts, newID, "created")
+		created := mediaInserts("created", "webtor.io", "unknown")
+		before := counter(t, created)
+		for range 2 {
+			rec := sendCtx(context.Background(), h, tok, "LINK:"+strings.ToUpper(old))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), `"id":"`+newID+`"`)
+			assertLinkBody(t, rec.Body.String())
+		}
+		// One Probe, keyed r/<old>: the second request is answered from the map.
+		m.m.AssertNumberOfCalls(t, "Probe", 1)
+		m.m.AssertCalled(t, "Probe", mock.Anything, mock.MatchedBy(func(in *m2tp.ProbeRequest) bool {
+			return in.GetUrl() == linkSrc && in.GetMedia() && in.GetPick() == ""
+		}), mock.Anything)
+		pushed := pushedLinks(ts)
+		require.Len(t, pushed, 2)
+		d, err := links.Parse(pushed[0].GetDescriptor_())
+		require.NoError(t, err)
+		assert.Equal(t, linkSrc, d.Src)
+		assert.NoError(t, links.Verify(newID, d))
+		assert.EqualValues(t, 2, counter(t, created)-before)
+	})
+
+	// The new version does not take the address insertion's answer from the
+	// map: it would be the version the address was inserted as, the old ID.
+	t.Run("address, then link:", func(t *testing.T) {
+		m := NewMagnet2TorrentMock()
+		m.m.On("Probe", mock.Anything, mock.Anything, mock.Anything).Return(mediaReply(), nil).Once()
+		m.m.On("Probe", mock.Anything, mock.Anything, mock.Anything).Return(newMediaReply(), nil)
+		h, _, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+		pullsDescriptor(t, ts, old, linkSrc, mediaReply().GetMedia())
+		stored(ts, newID, "created")
+		ts.On("Files", mock.Anything, filesOf(old), mock.Anything).Return(linkFiles("b.mp4", 734003200), nil)
+		var ids []string
+		for _, body := range []string{linkSrc, "link:" + old} {
+			rec := sendCtx(context.Background(), h, tok, body)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var rr ResourceResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rr))
+			ids = append(ids, rr.ID)
+		}
+		assert.Equal(t, []string{old, newID}, ids)
+		m.m.AssertNumberOfCalls(t, "Probe", 2)
+	})
+}
+
+// The source serves the version stored: the old ID, existing.
+func TestLinkNewVersionSame(t *testing.T) {
+	m := probing(mediaReply(), nil)
+	h, _, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+	old := mediaID(t, linkSrc, mediaReply().GetMedia())
+	pullsDescriptor(t, ts, old, linkSrc, mediaReply().GetMedia())
+	stored(ts, old, "existing")
+	existing := mediaInserts("existing", "webtor.io", "unknown")
+	before := counter(t, existing)
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "link:"+old)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"id":"`+old+`"`)
+	assert.EqualValues(t, 1, counter(t, existing)-before)
+}
+
+// Every refusal comes before Probe, counted as media.
+func TestLinkNewVersionRefusals(t *testing.T) {
+	old := mediaID(t, linkSrc, mediaReply().GetMedia())
+	const (
+		parseJSON = `{"error":"failed to parse link"}`
+		doorJSON  = `{"error":"web links are off on this server","code":"link_door"}`
+	)
+	for _, c := range []struct {
+		name    string
+		body    string
+		domain  string // the caller's claim; "": webtor.io, a door with media
+		pull    error  // PullLink's error; nil: old's descriptor
+		kind    string // the k of old's descriptor; "": direct
+		status  int
+		json    string
+		outcome string // of restapi_link_insert_total{kind="media"}
+		door    string // its door label; "": webtor.io
+		pulled  bool   // PullLink is called
+	}{
+		{name: "torrent ID", body: "link:" + sintelID, status: 400, json: parseJSON, outcome: "refused"},
+		{name: "not an ID", body: "link:xyz", status: 400, json: parseJSON, outcome: "refused"},
+		{name: "other door", domain: "other.example", status: 403, json: doorJSON, outcome: "link_door", door: "other"},
+		{name: "door without media", domain: "rapidapi.com", status: 422, json: linkFileJSON, outcome: "link_file", door: "rapidapi.com"},
+		{name: "no record", pull: status.Error(codes.NotFound, ""), status: 422, pulled: true,
+			json: `{"error":"the site no longer serves this file","code":"link_gone"}`, outcome: "link_gone"},
+		{name: "blocked", pull: status.Error(codes.PermissionDenied, ""), status: 403, pulled: true,
+			json: `{"error":"this link is blocked","code":"link_blocked"}`, outcome: "link_blocked"},
+		{name: "host_denied", pull: infoErr(codes.PermissionDenied, "torrent-store", "host_denied"), status: 403, pulled: true,
+			json: doorJSON, outcome: "link_door"},
+		{name: "store without links", pull: status.Error(codes.Unimplemented, ""), status: 422, pulled: true,
+			json: linkFileJSON, outcome: "link_file"},
+		{name: "not a direct link", kind: "page", status: 422, pulled: true, json: linkFileJSON, outcome: "link_file"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := probing(newMediaReply(), nil)
+			h, _, ts := mediaWeb(t, m, []string{"webtor.io", "rapidapi.com"}, []string{"webtor.io"})
+			if c.pull != nil {
+				ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(nil, c.pull)
+			} else { // old's descriptor and, what the refusal must not reach, a stored new version
+				d := mediaDescriptor(linkSrc)
+				d.K = cmp.Or(c.kind, d.K)
+				b, err := links.Encode(d)
+				require.NoError(t, err)
+				ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: b}, nil)
+				stored(ts, mediaID(t, linkSrc, newMediaReply().GetMedia()), "created")
+			}
+			inserts := mediaInserts(c.outcome, cmp.Or(c.door, "webtor.io"), "")
+			before := counter(t, inserts)
+			body := cmp.Or(c.body, "link:"+old)
+			rec := sendCtx(context.Background(), h, siteToken(t, cmp.Or(c.domain, "webtor.io"), "", ""), body)
+			require.Equal(t, c.status, rec.Code, rec.Body.String())
+			assert.JSONEq(t, c.json, rec.Body.String())
+			assert.EqualValues(t, 1, counter(t, inserts)-before)
+			if !c.pulled {
+				ts.AssertNotCalled(t, "PullLink", mock.Anything, mock.Anything, mock.Anything)
+			}
+			assertNoProbe(t, m)
+			assertNoPushLink(t, ts)
+		})
+	}
+
+	t.Run("rate", func(t *testing.T) {
+		m := probing(refusalReply("none"), nil)
+		h, _, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+		pullsDescriptor(t, ts, old, linkSrc, mediaReply().GetMedia())
+		tok := siteToken(t, "webtor.io", "", "203.0.113.7")
+		assert.Equal(t, repeat(422, 10), postN(h, tok, 10))
+		limited := mediaInserts("link_rate", "webtor.io", "")
+		before := counter(t, limited)
+		rec := sendCtx(context.Background(), h, tok, "link:"+old)
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+		assert.JSONEq(t, `{"error":"too many links in a row: wait a minute; magnets are not limited","code":"link_rate"}`, rec.Body.String())
+		assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+		assert.EqualValues(t, 1, counter(t, limited)-before)
+		ts.AssertNotCalled(t, "PullLink", mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+// Review Focus 5. The new version of a file the source has deleted is an
+// honest refusal: nothing is stored, the old ID stays as it was, and the code
+// says the file is gone, not that a page has no magnet.
+func TestLinkNewVersionSourceGone(t *testing.T) {
+	m := probing(refusalReply("none"), nil)
+	h, _, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+	old := mediaID(t, linkSrc, mediaReply().GetMedia())
+	pullsDescriptor(t, ts, old, linkSrc, mediaReply().GetMedia())
+	gone := mediaInserts("link_gone", "webtor.io", "")
+	before := counter(t, gone)
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", uidA, ""), "link:"+old)
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"error":"the site no longer serves this file","code":"link_gone"}`, rec.Body.String())
+	assert.EqualValues(t, 1, counter(t, gone)-before)
+	ts.AssertNotCalled(t, "PushLink", mock.Anything, mock.Anything, mock.Anything)
+}
+
+// The descriptor's address goes to Probe only: never into an answer or a
+// log, whatever the store and m2t answer. Their errors carry it to prove only
+// their code is logged.
+func TestLinkNewVersionNoAddress(t *testing.T) {
+	const src = "https://files.example.org/secret-dir/b.mp4"
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	defer log.SetLevel(log.GetLevel())
+	log.SetLevel(log.DebugLevel)
+	old := mediaID(t, src, mediaReply().GetMedia())
+	for _, c := range []struct {
+		name   string
+		rep    *m2tp.ProbeReply
+		perr   error // Probe's
+		pull   error // PullLink's; nil: old's descriptor
+		status int
+	}{
+		{name: "new version", rep: newMediaReply(), status: 200},
+		{name: "source gone", rep: refusalReply("none"), status: 422},
+		{name: "no record", pull: status.Error(codes.NotFound, src), status: 422},
+		{name: "store unavailable", pull: status.Error(codes.Unavailable, src), status: 503},
+		{name: "m2t unavailable", perr: status.Error(codes.Unavailable, src), status: 503},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, w, ts := mediaWeb(t, probing(c.rep, c.perr), []string{"webtor.io"}, []string{"webtor.io"})
+			if c.pull != nil {
+				ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(nil, c.pull)
+			} else {
+				pullsDescriptor(t, ts, old, src, mediaReply().GetMedia())
+			}
+			stored(ts, mediaID(t, src, newMediaReply().GetMedia()), "created")
+			rec, texts := postLogged(t, w, hook, siteToken(t, "webtor.io", "", ""), "link:"+old)
+			require.Equal(t, c.status, rec.Code, rec.Body.String())
+			for i, s := range texts {
+				assert.NotContains(t, s, "secret-dir")
+				if i > 0 { // the body may name the host (link.host); a log may not
+					assert.NotContains(t, s, "files.example.org")
+				}
+			}
+		})
+	}
 }

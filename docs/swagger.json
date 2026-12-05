@@ -13,7 +13,7 @@
     "paths": {
         "/resource/": {
             "post": {
-                "description": "Receives torrent or magnet-uri in request body.\nA body over 50 MiB is refused with 413.\nIf magnet-uri provided instead of torrent, then it tries to fetch torrent from BitTorrent network (timeout 3 minutes).\nA magnet-uri without tr= trackers that resolves to a private (BEP 27) torrent not stored yet is refused with 422 private_magnet: such a torrent only works through trackers, so upload its .torrent file or add your tracker to the magnet.\nA private torrent is answered with \"private\": true and without its trackers. Who calls is read from the signed X-Token header only.\nA private .torrent or magnet is stored for the caller; torrent-store's refusal is a 422 with code private_needs_account, private_unavailable, private_no_tracker or private_too_many_trackers.\nA magnet with tr= for a stored private torrent goes through when the caller has a record of it. Otherwise its trackers are checked: accepted stores it for the caller and answers \"verified\": \"accepted\"; refused is 422 private_tracker_refused with the tracker's reason; invalid is 422 private_no_tracker; an unavailable check is 503 private_verify_unavailable with Retry-After. Checks are limited per user: 429 with Retry-After.\nAn infohash or a magnet without tr= of a stored private torrent is answered as GET /resource/{resource_id}: 403 private_torrent (reason sign_in, no_record or token_in_query) or 403 private_unavailable.\nA private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.\nThe body may also be the web address (http:// or https://) of a page with a torrent or of a .torrent file, when links are on (LINK_DOORS and MAGNET2TORRENT_SERVICE_HOST are set). The answer is the same ResourceResponse as for the torrent.\nRefusals carry ErrorResponse.code. 422: link_none, link_listing, link_several (with candidates [{name, size, infohash}]: repeat with ?pick=\u003cinfohash\u003e and the same body), link_protected, link_refused, link_timeout, link_local, link_file, link_cloud, link_platform, link_signed. 403: link_door. 429: link_rate and link_busy, with Retry-After. 408: the client went away. 503: magnet2torrent is unavailable.",
+                "description": "Receives torrent or magnet-uri in request body.\nA body over 50 MiB is refused with 413.\nIf magnet-uri provided instead of torrent, then it tries to fetch torrent from BitTorrent network (timeout 3 minutes).\nA magnet-uri without tr= trackers that resolves to a private (BEP 27) torrent not stored yet is refused with 422 private_magnet: such a torrent only works through trackers, so upload its .torrent file or add your tracker to the magnet.\nA private torrent is answered with \"private\": true and without its trackers. Who calls is read from the signed X-Token header only.\nA private .torrent or magnet is stored for the caller; torrent-store's refusal is a 422 with code private_needs_account, private_unavailable, private_no_tracker or private_too_many_trackers.\nA magnet with tr= for a stored private torrent goes through when the caller has a record of it. Otherwise its trackers are checked: accepted stores it for the caller and answers \"verified\": \"accepted\"; refused is 422 private_tracker_refused with the tracker's reason; invalid is 422 private_no_tracker; an unavailable check is 503 private_verify_unavailable with Retry-After. Checks are limited per user: 429 with Retry-After.\nAn infohash or a magnet without tr= of a stored private torrent is answered as GET /resource/{resource_id}: 403 private_torrent (reason sign_in, no_record or token_in_query) or 403 private_unavailable.\nA private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.\nThe body may also be the web address (http:// or https://) of a page with a torrent or of a .torrent file, when links are on (LINK_DOORS and MAGNET2TORRENT_SERVICE_HOST are set). The answer is the same ResourceResponse as for the torrent.\nWhen the caller's door is also in LINK_MEDIA_DOORS, the body may be the direct address of a video or audio file. The answer is a ResourceResponse with link {kind, host, fp, fph, secure, strong} and without magnet_uri.\nThe body link:\u003cresource_id\u003e of such a file probes its source again and answers the ID of the version the source serves now: a new ID when the file changed, the same one when it did not.\nRefusals carry ErrorResponse.code. 422: link_none, link_listing, link_several (with candidates [{name, size, infohash}]: repeat with ?pick=\u003cinfohash\u003e and the same body), link_protected, link_refused, link_timeout, link_local, link_file (a file, while the caller's door takes no media), link_cloud, link_platform, link_signed, link_norange, link_type, link_changed, link_gone (on link:\u003cresource_id\u003e: no such link, or the source no longer serves the file). 403: link_blocked, link_door (links are off on this server or for the host of the source). 429: link_rate and link_busy, with Retry-After. 408: the client went away. 503: magnet2torrent is unavailable.",
                 "consumes": [
                     "*/*"
                 ],
@@ -108,7 +108,7 @@
         },
         "/resource/{resource_id}": {
             "get": {
-                "description": "Receives resource id and returns resource.\nA private (BEP 27) torrent (\"private\": true) is answered only to a signed-in caller with a record of it; who calls is read from the signed X-Token header only.\nOtherwise 403 with code private_torrent and reason sign_in, no_record or token_in_query (a token in the token query parameter), or 403 private_unavailable.\nA private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.",
+                "description": "Receives resource id and returns resource.\nA private (BEP 27) torrent (\"private\": true) is answered only to a signed-in caller with a record of it; who calls is read from the signed X-Token header only.\nOtherwise 403 with code private_torrent and reason sign_in, no_record or token_in_query (a token in the token query parameter), or 403 private_unavailable.\nA private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.\nA web link resource (an ID starting with a71016d62482) has no magnet_uri and carries link {kind, host, fp, fph, secure, strong}; its .torrent is 404. When the host of its source is denied on the server (LINK_DENY_HOSTS), it is 403 with code link_door.",
                 "consumes": [
                     "*/*"
                 ],
@@ -713,6 +713,35 @@
                 }
             }
         },
+        "services.LinkInfo": {
+            "type": "object",
+            "properties": {
+                "fp": {
+                    "description": "FP is the content fingerprint, 64 hex: SHA-256 of the size and the\nfirst and last 64 KiB of the file.",
+                    "type": "string"
+                },
+                "fph": {
+                    "description": "FPH is FP bound to the site of the source, 64 hex.",
+                    "type": "string"
+                },
+                "host": {
+                    "description": "Host is the host name of the source.",
+                    "type": "string"
+                },
+                "kind": {
+                    "description": "Kind is direct: a video or audio file served by its address as is.",
+                    "type": "string"
+                },
+                "secure": {
+                    "description": "Secure is true when the source is read over https.",
+                    "type": "boolean"
+                },
+                "strong": {
+                    "description": "Strong is true when a strong ETag pins the version, false when Last-Modified does.",
+                    "type": "boolean"
+                }
+            }
+        },
         "services.ListItem": {
             "type": "object",
             "properties": {
@@ -833,6 +862,14 @@
                 },
                 "id": {
                     "type": "string"
+                },
+                "link": {
+                    "description": "Link is set for a web link resource only (an ID starting with\na71016d62482): what it tells of its source. Such a resource has no\nmagnet_uri and no .torrent file.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/services.LinkInfo"
+                        }
+                    ]
                 },
                 "magnet_uri": {
                     "type": "string"
