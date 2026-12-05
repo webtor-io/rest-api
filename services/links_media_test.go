@@ -6,11 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
@@ -493,4 +498,89 @@ func TestLinkMediaDoorPerCaller(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
 	assert.JSONEq(t, linkFileJSON, rec.Body.String())
 	assert.Equal(t, []bool{true, false}, asked)
+}
+
+func repeatRedis(t *testing.T) (*miniredis.Miniredis, redis.UniversalClient) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	cl := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { cl.Close() })
+	return mr, cl
+}
+
+func TestLinkRepeat(t *testing.T) {
+	mr, cl := repeatRedis(t)
+	l := newLinks(nil, []string{"webtor.io"}).WithRedis(cl)
+	l.repeatKey = []byte("k")
+	sk := strings.Repeat("1", 40)
+	ctx := context.Background()
+	a := callerClaims{UID: uidA}
+	b := callerClaims{UID: uidB}
+	guest := callerClaims{raw: jwt.MapClaims{"remoteAddress": "203.0.113.7"}}
+
+	assert.Equal(t, repeatFirst, l.repeatOf(ctx, sk, a))
+	assert.Equal(t, repeatSelf, l.repeatOf(ctx, sk, a))
+	assert.Equal(t, repeatOther, l.repeatOf(ctx, sk, b))
+	assert.Equal(t, repeatOther, l.repeatOf(ctx, sk, guest))
+	for _, k := range mr.Keys() {
+		v, err := mr.Get(k)
+		require.NoError(t, err)
+		for _, s := range []string{uidA, uidB, "203.0.113.7"} {
+			assert.NotContains(t, k, s)
+			assert.NotContains(t, v, s)
+		}
+	}
+	mr.FastForward(25 * time.Hour)
+	assert.Equal(t, repeatFirst, l.repeatOf(ctx, sk, b))
+
+	// An empty secret makes the value a plain hash: nothing is written.
+	mr2, cl2 := repeatRedis(t)
+	l2 := newLinks(nil, []string{"webtor.io"}).WithRedis(cl2)
+	assert.Equal(t, repeatUnknown, l2.repeatOf(ctx, sk, a))
+	assert.Empty(t, mr2.Keys())
+
+	mr.Close()
+	assert.Equal(t, repeatUnknown, l.repeatOf(ctx, sk, a))
+	assert.Equal(t, repeatUnknown, newLinks(nil, []string{"webtor.io"}).repeatOf(ctx, sk, a))
+}
+
+func TestLinkMediaRepeatMetric(t *testing.T) {
+	m := probing(mediaReply(), nil)
+	h, w, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+	_, cl := repeatRedis(t)
+	w.links.WithRedis(cl)
+	w.links.repeatKey = []byte("k")
+	id := mediaID(t, linkSrc, mediaReply().GetMedia())
+	ts.On("PushLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushLinkReply{Id: id, Outcome: "created"}, nil).Once()
+	ts.On("PushLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushLinkReply{Id: id, Outcome: "existing"}, nil)
+	ts.On("Files", mock.Anything, filesOf(id), mock.Anything).Return(linkFiles("b.mp4", 734003200), nil)
+	first, other := mediaInserts("created", "webtor.io", "first"), mediaInserts("existing", "webtor.io", "other")
+	firstBefore, otherBefore := counter(t, first), counter(t, other)
+
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", uidA, ""), linkSrc)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = sendCtx(context.Background(), h, siteToken(t, "webtor.io", uidB, ""), linkSrc)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.EqualValues(t, 1, counter(t, first)-firstBefore)
+	assert.EqualValues(t, 1, counter(t, other)-otherBefore)
+
+	// A door's media series exist from newLinks on, at 0.
+	door := strconv.FormatInt(time.Now().UnixNano(), 36) + ".example.net"
+	newLinks(m, []string{"webtor.io", door})
+	found := false
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			l := map[string]string{}
+			for _, p := range m.GetLabel() {
+				l[p.GetName()] = p.GetValue()
+			}
+			if mf.GetName() == "restapi_link_insert_total" && l["door"] == door && l["kind"] == "media" && l["outcome"] == "created" && l["repeat"] == "other" {
+				found = true
+				assert.Zero(t, m.GetCounter().GetValue())
+			}
+		}
+	}
+	assert.True(t, found)
 }

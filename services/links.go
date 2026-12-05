@@ -3,7 +3,9 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"math"
 	"net/http"
@@ -61,6 +63,13 @@ const (
 	repeatSelf    = "self"
 	repeatOther   = "other"
 	repeatUnknown = "unknown"
+
+	// linkRepeatPrefix/<sk> holds, for linkRepeatTTL from the first insertion,
+	// who made it: an HMAC, never a uid or an address.
+	linkRepeatPrefix = "restapi:link:first:"
+	linkRepeatTTL    = 24 * time.Hour
+	// linkRepeatTimeout bounds repeatOf: it is in the answer's path.
+	linkRepeatTimeout = 300 * time.Millisecond
 
 	// reasonProbeBusy is magnet2torrent's ErrorInfo reason when all its Probe slots are taken.
 	reasonProbeBusy = "probe_busy"
@@ -146,6 +155,9 @@ type Links struct {
 	// limit is the bucket of insertions by address: this process's until
 	// WithRedis puts it in Redis for every replica.
 	limit *RateLimiter
+	// rdb and repeatKey (EXPORT_API_SECRET) make the repeat label; see repeatOf.
+	rdb       redis.UniversalClient
+	repeatKey []byte
 }
 
 func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
@@ -191,6 +203,7 @@ func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
 		log.Infof("link media: on, LINK_MEDIA_DOORS=%s", strings.Join(media, ","))
 	}
 	l := newLinks(m2t, doors)
+	l.repeatKey = []byte(c.String(exportApiSecretFlag))
 	for _, d := range media {
 		l.mediaDoors[d] = true
 	}
@@ -237,7 +250,41 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 // WithRedis moves the insertion bucket into Redis, shared by the replicas.
 func (l *Links) WithRedis(cl redis.UniversalClient) *Links {
 	l.limit = l.limit.WithRedis(cl, linkRatePrefix)
+	l.rdb = cl
 	return l
+}
+
+// repeatOf says whether the caller is the first to insert the file at source
+// key sk in a day, the same caller again, or another. The value kept is
+// HMAC(EXPORT_API_SECRET, "link-repeat" 0x00 linkRateKey(cl)): without Redis
+// or the secret (an empty key makes it a plain hash, which a guest's IPv4
+// is recovered from by brute force), or when Redis fails or is slow, it is
+// unknown and nothing is written.
+func (l *Links) repeatOf(ctx context.Context, sk string, cl callerClaims) string {
+	if l.rdb == nil || len(l.repeatKey) == 0 {
+		return repeatUnknown
+	}
+	ctx, cancel := context.WithTimeout(ctx, linkRepeatTimeout)
+	defer cancel()
+	h := hmac.New(sha256.New, l.repeatKey)
+	h.Write([]byte("link-repeat\x00" + linkRateKey(cl)))
+	v := hex.EncodeToString(h.Sum(nil))
+	key := linkRepeatPrefix + sk
+	ok, err := l.rdb.SetNX(ctx, key, v, linkRepeatTTL).Result()
+	if err != nil {
+		return repeatUnknown
+	}
+	if ok {
+		return repeatFirst
+	}
+	got, err := l.rdb.Get(ctx, key).Result()
+	switch {
+	case err != nil:
+		return repeatUnknown
+	case got == v:
+		return repeatSelf
+	}
+	return repeatOther
 }
 
 // linkRateKey is whose bucket an insertion spends: the user's, else the
@@ -336,7 +383,7 @@ func (s *Web) postLink(g *gin.Context, body string, cl callerClaims) {
 		outcome = linkOutcome(err)
 	}
 	if outcome == outcomeCreated || outcome == outcomeExisting || outcome == outcomeExistingMismatch {
-		repeat = repeatUnknown
+		repeat = s.links.repeatOf(g.Request.Context(), note.sk, cl)
 	}
 	linkInsertTotal.WithLabelValues(note.kind, outcome, door, repeat).Inc()
 	if err != nil {
