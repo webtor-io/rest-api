@@ -522,6 +522,8 @@ func TestLinkRepeat(t *testing.T) {
 	assert.Equal(t, repeatSelf, l.repeatOf(ctx, sk, a))
 	assert.Equal(t, repeatOther, l.repeatOf(ctx, sk, b))
 	assert.Equal(t, repeatOther, l.repeatOf(ctx, sk, guest))
+	// The key depends on sk: another file's first insertion is first again.
+	assert.Equal(t, repeatFirst, l.repeatOf(ctx, strings.Repeat("2", 40), b))
 	for _, k := range mr.Keys() {
 		v, err := mr.Get(k)
 		require.NoError(t, err)
@@ -547,7 +549,7 @@ func TestLinkRepeat(t *testing.T) {
 func TestLinkMediaRepeatMetric(t *testing.T) {
 	m := probing(mediaReply(), nil)
 	h, w, ts := mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
-	_, cl := repeatRedis(t)
+	mr, cl := repeatRedis(t)
 	w.links.WithRedis(cl)
 	w.links.repeatKey = []byte("k")
 	id := mediaID(t, linkSrc, mediaReply().GetMedia())
@@ -563,6 +565,10 @@ func TestLinkMediaRepeatMetric(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.EqualValues(t, 1, counter(t, first)-firstBefore)
 	assert.EqualValues(t, 1, counter(t, other)-otherBefore)
+	// postLink passes the descriptor's sk: the key is the source's.
+	norm, err := links.Normalize(linkSrc)
+	require.NoError(t, err)
+	assert.True(t, mr.Exists(linkRepeatPrefix+links.SourceKey(norm)), "%v", mr.Keys())
 
 	// A door's media series exist from newLinks on, at 0.
 	door := strconv.FormatInt(time.Now().UnixNano(), 36) + ".example.net"
