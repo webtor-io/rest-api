@@ -72,6 +72,9 @@ func (s *Web) storeLink(g *gin.Context, norm string, m *m2tp.ProbeMedia, cl call
 	if err != nil {
 		return nil, err
 	}
+	if len(b) > links.MaxDescriptor { // a long ETag or address: the store's Parse refuses it
+		return nil, errLinkParse
+	}
 	ctx := g.Request.Context()
 	var outcome string
 	rep, err := s.rm.pushLink(ctx, b, cl.uploader())

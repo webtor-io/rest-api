@@ -320,6 +320,23 @@ func TestLinkMediaStoreRefusals(t *testing.T) {
 	}
 }
 
+// A source's validator can make the descriptor longer than the store parses:
+// refused as an address that does not parse, never sent, never a 5xx.
+func TestLinkMediaDescriptorTooLong(t *testing.T) {
+	rep := mediaReply()
+	rep.GetMedia().Etag = `"` + strings.Repeat("a", links.MaxDescriptor) + `"`
+	h, _, ts := mediaWeb(t, probing(rep, nil), []string{"webtor.io"}, []string{"webtor.io"})
+	// What the store answers a descriptor over links.MaxDescriptor.
+	ts.On("PushLink", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.InvalidArgument, "")).Maybe()
+	refused := mediaInserts("refused", "webtor.io", "")
+	before := counter(t, refused)
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), linkSrc)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"error":"failed to parse link"}`, rec.Body.String())
+	assert.EqualValues(t, 1, counter(t, refused)-before)
+	assertNoPushLink(t, ts)
+}
+
 // A descriptor stored and then not answered is counted as the error the
 // caller got, not as created.
 func TestLinkMediaAnswerFails(t *testing.T) {
