@@ -5,6 +5,7 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/urfave/cli"
+	"github.com/webtor-io/torrent-store/links"
 )
 
 const (
@@ -212,6 +213,11 @@ func NewDownloadExporter(ub *URLBuilder) *DownloadExporter {
 }
 
 func (s *DownloadExporter) Export(r *Resource, i *ListItem, g ParamGetter) (*ExportItem, error) {
+	// A link is one file: there is nothing to archive. nil, nil — an error
+	// would turn the whole export into a 500 (R4-7).
+	if i.Type == ListTypeDirectory && links.Is(r.ID) {
+		return nil, nil
+	}
 	url, err := s.BuildURL(r, i, g)
 	if err != nil {
 		return nil, err

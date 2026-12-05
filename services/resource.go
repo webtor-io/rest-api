@@ -19,6 +19,7 @@ import (
 	"github.com/webtor-io/rest-api/services/uploads"
 
 	m2tp "github.com/webtor-io/magnet2torrent/proto"
+	"github.com/webtor-io/torrent-store/links"
 	tsp "github.com/webtor-io/torrent-store/proto"
 )
 
@@ -44,6 +45,8 @@ type Resource struct {
 	UIDs []string `json:"-"`
 	// Reserved is the bytes an upload holds on its seeder; nil for a torrent.
 	Reserved *int64
+	// Link is the source of a web link resource; nil for a torrent.
+	Link *LinkInfo
 }
 
 type File struct {
@@ -90,9 +93,15 @@ func splitPieces(buf []byte) []Hash {
 	return hashes
 }
 
+// linkManifestExpire is how long a web link's manifest is kept: a minute, not
+// a torrent's 600 s, so a ban reaches a link's page within ≈ 2.5 minutes
+// (with the store's 30 s abuse cache and web-ui's minute).
+var linkManifestExpire = 60 * time.Second
+
 type ResourceMap struct {
 	*lazymap.LazyMap[*Resource]
 	manifests           *lazymap.LazyMap[*Resource]
+	linkManifests       *lazymap.LazyMap[*Resource] // manifests of web link IDs: lazymap has no TTL per key
 	ts                  TorrentStoreGetter
 	m2t                 Magnet2TorrentGetter
 	magnetTimeout       time.Duration
@@ -119,6 +128,11 @@ func NewResourceMap(ts TorrentStoreGetter, m2t Magnet2TorrentGetter, up *UploadM
 		Expire:      600 * time.Second,
 		Capacity:    1000,
 	})
+	linkManifests := lazymap.New[*Resource](&lazymap.Config{
+		Concurrency: 100,
+		Expire:      linkManifestExpire,
+		Capacity:    1000,
+	})
 	return &ResourceMap{
 		LazyMap: lazymap.New[*Resource](&lazymap.Config{
 			Concurrency: 100,
@@ -126,6 +140,7 @@ func NewResourceMap(ts TorrentStoreGetter, m2t Magnet2TorrentGetter, up *UploadM
 			Capacity:    1000,
 		}),
 		manifests:           manifests,
+		linkManifests:       linkManifests,
 		ts:                  ts,
 		m2t:                 m2t,
 		torrentStoreTimeout: 10 * time.Second,
@@ -602,7 +617,11 @@ func (s *ResourceMap) GetManifest(ctx context.Context, infohash string) (*Resour
 		}
 		return s.uploads.Manifest(ctx, infohash)
 	}
-	return s.manifests.Get(infohash, func() (*Resource, error) {
+	m := s.manifests
+	if links.Is(infohash) {
+		m = s.linkManifests
+	}
+	return m.Get(infohash, func() (*Resource, error) {
 		return s.getManifest(ctx, infohash)
 	})
 }
@@ -642,6 +661,7 @@ func (s *ResourceMap) getManifest(ctx context.Context, infohash string) (*Resour
 		Name:    rep.GetName(),
 		Type:    ResourceTypeSha1,
 		Private: *rep.Private,
+		Link:    linkInfo(rep.GetLink()),
 	}
 	for _, f := range rep.GetFiles() {
 		// Same normalisation as parseTorrent: the manifest is the path
@@ -658,4 +678,12 @@ func (s *ResourceMap) getManifest(ctx context.Context, infohash string) (*Resour
 		})
 	}
 	return r, nil
+}
+
+// linkInfo is the store's FilesReply.link as rest-api answers it; nil for a torrent.
+func linkInfo(l *tsp.LinkInfo) *LinkInfo {
+	if l == nil {
+		return nil
+	}
+	return &LinkInfo{Kind: l.GetKind(), Host: l.GetHost(), FP: l.GetFp(), FPH: l.GetFph(), Secure: l.GetSecure(), Strong: l.GetStrong()}
 }

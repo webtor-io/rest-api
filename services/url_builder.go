@@ -11,6 +11,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/pkg/errors"
+	"github.com/webtor-io/torrent-store/links"
 
 	"github.com/urfave/cli"
 )
@@ -227,7 +228,13 @@ func (s *BaseURLBuilder) getRequestID() string {
 
 func (s *BaseURLBuilder) BuildBaseURL(i *MyURL) (u *MyURL, err error) {
 	u = i
-	u.Path = s.pathPrefix + s.r.ID + "/" + strings.Trim(s.i.PathStr, "/")
+	// The link class is read through THP's /link/ route; /torrent/ and
+	// /upload/ are never issued for it (R4-3).
+	ns := ""
+	if links.Is(s.r.ID) {
+		ns = "link/"
+	}
+	u.Path = s.pathPrefix + ns + s.r.ID + "/" + strings.Trim(s.i.PathStr, "/")
 	q := u.Query()
 	apiKey := s.getApiKey()
 	if apiKey != "" {

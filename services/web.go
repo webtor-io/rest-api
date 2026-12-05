@@ -22,6 +22,7 @@ import (
 	"github.com/webtor-io/lazymap"
 	"github.com/webtor-io/rest-api/docs"
 	"github.com/webtor-io/rest-api/services/uploads"
+	"github.com/webtor-io/torrent-store/links"
 )
 
 // @title           Webtor API
@@ -116,7 +117,9 @@ var errBodyTooLarge = &apiError{
 // @Description An infohash or a magnet without tr= of a stored private torrent is answered as GET /resource/{resource_id}: 403 private_torrent (reason sign_in, no_record or token_in_query) or 403 private_unavailable.
 // @Description A private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.
 // @Description The body may also be the web address (http:// or https://) of a page with a torrent or of a .torrent file, when links are on (LINK_DOORS and MAGNET2TORRENT_SERVICE_HOST are set). The answer is the same ResourceResponse as for the torrent.
-// @Description Refusals carry ErrorResponse.code. 422: link_none, link_listing, link_several (with candidates [{name, size, infohash}]: repeat with ?pick=<infohash> and the same body), link_protected, link_refused, link_timeout, link_local, link_file, link_cloud, link_platform, link_signed. 403: link_door. 429: link_rate and link_busy, with Retry-After. 408: the client went away. 503: magnet2torrent is unavailable.
+// @Description When the caller's door is also in LINK_MEDIA_DOORS, the body may be the direct address of a video or audio file. The answer is a ResourceResponse with link {kind, host, fp, fph, secure, strong} and without magnet_uri.
+// @Description The body link:<resource_id> of such a file probes its source again and answers the ID of the version the source serves now: a new ID when the file changed, the same one when it did not.
+// @Description Refusals carry ErrorResponse.code. 422: link_none, link_listing, link_several (with candidates [{name, size, infohash}]: repeat with ?pick=<infohash> and the same body), link_protected, link_refused, link_timeout, link_local, link_file (a file, while the caller's door takes no media), link_cloud, link_platform, link_signed, link_norange, link_type, link_changed (on link:<resource_id> it is link_norange: the source changed the file under the same size and version), link_gone (on link:<resource_id>: no such link, or the source no longer serves the file). 403: link_blocked, link_door (links are off on this server or for the host of the source). 429: link_rate and link_busy, with Retry-After. 408: the client went away. 503: magnet2torrent is unavailable.
 // @Param resource body string true "resource" example("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.empire-js.us%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&tr=wss%3A%2F%2Ftracker.fastcast.nz&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F")
 // @Param pick query string false "infohash of the torrent to open when a page has several (link_several)"
 // @Schemes
@@ -162,7 +165,14 @@ func (s *Web) postResource(g *gin.Context) {
 		g.Error(err)
 		return
 	}
-	rr, err := s.storeParsed(g, r, bb, cl)
+	var rr *ResourceResponse
+	if r.Type == ResourceTypeSha1 && links.Is(r.ID) {
+		// Read as GET reads it, never Touched or Pulled: the store refuses a
+		// torrent Pull of a link ID (link_class).
+		rr, err = s.manifestResponse(g, r.ID)
+	} else {
+		rr, err = s.storeParsed(g, r, bb, cl)
+	}
 	if err != nil {
 		g.Error(err)
 		return
@@ -220,6 +230,7 @@ func (s *Web) storeParsed(g *gin.Context, r *Resource, b []byte, cl callerClaims
 // @Description A private (BEP 27) torrent ("private": true) is answered only to a signed-in caller with a record of it; who calls is read from the signed X-Token header only.
 // @Description Otherwise 403 with code private_torrent and reason sign_in, no_record or token_in_query (a token in the token query parameter), or 403 private_unavailable.
 // @Description A private torrent is answered 503 when torrent-store cannot decide: with code store_outdated if it predates private records, without code if it is unavailable.
+// @Description A web link resource (an ID starting with a71016d62482) has no magnet_uri and carries link {kind, host, fp, fph, secure, strong}; its .torrent is 404. When the host of its source is denied on the server (LINK_DENY_HOSTS), it is 403 with code link_door.
 // @Schemes
 // @Param resource_id path string true "resource_id" example("08ada5a7a6183aae1e09d831df6748d566095a10")
 // @Tags  resource
@@ -238,31 +249,40 @@ func (s *Web) getResource(g *gin.Context) {
 		s.getTorrent(g)
 		return
 	}
-	// Serve from the lightweight manifest (Files RPC) instead of pulling and
-	// parsing the whole .torrent: this endpoint only needs id/name/structure.
-	// The magnet is synthesized from the infohash — the torrent is already in
-	// the store, so a trackerless magnet resolves fine for webtor. An upload
-	// has no magnet: there is no swarm to resolve it from.
-	r, err := s.rm.GetManifest(g.Request.Context(), strings.ToLower(id))
+	rr, err := s.manifestResponse(g, strings.ToLower(id))
 	if err != nil {
 		g.Error(err)
 		return
 	}
+	g.PureJSON(http.StatusOK, rr)
+}
+
+// manifestResponse is what GET /resource/<id> answers, read from the
+// lightweight manifest (Files RPC) instead of pulling and parsing the whole
+// .torrent: only id/name/structure are needed. The magnet is synthesized from
+// the infohash — the torrent is already in the store, so a trackerless magnet
+// resolves fine for webtor. An upload and a web link have no magnet: there is
+// no swarm to resolve them from.
+func (s *Web) manifestResponse(g *gin.Context, id string) (*ResourceResponse, error) {
+	r, err := s.rm.GetManifest(g.Request.Context(), id)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := s.privateAllowed(g, r, routeResource); err != nil {
-		g.Error(err)
-		return
+		return nil, err
 	}
 	rr := &ResourceResponse{
 		ID:       r.ID,
 		Name:     r.Name,
 		Private:  r.Private,
 		Reserved: r.Reserved,
+		Link:     r.Link,
 	}
-	if !uploads.HomeHosted(r.ID) {
+	if !uploads.HomeHosted(r.ID) && !links.Is(r.ID) {
 		rr.MagnetURI = magnetFromInfoHash(r.ID, r.Name)
 	}
 	s.fillResourceStructure(rr, r)
-	g.PureJSON(http.StatusOK, rr)
+	return rr, nil
 }
 
 // fillResourceStructure sets MultiFile and, for single-file-mode torrents
@@ -294,6 +314,10 @@ func magnetFromInfoHash(id, name string) string {
 	return m
 }
 
+// errLinkNoTorrent answers the .torrent of a web link ID, unread: the store
+// would refuse a torrent Pull of it with a 403 that says nothing.
+var errLinkNoTorrent = &apiError{Status: http.StatusNotFound, Msg: "a web link has no .torrent file"}
+
 // @Summary Returns torrent for resource
 // @Description Receives id and returns torrent file (binary, Content-Type application/x-bittorrent) for resource.
 // @Description The .torrent of a private (BEP 27) torrent is served to internal callers only: 403 with code private_torrent_file.
@@ -311,6 +335,10 @@ func magnetFromInfoHash(id, name string) string {
 func (s *Web) getTorrent(g *gin.Context) {
 	id := g.Param("resource_id")
 	id = strings.TrimSuffix(id, ".torrent")
+	if links.Is(strings.ToLower(id)) {
+		g.Error(errLinkNoTorrent)
+		return
+	}
 	r, err := s.rm.Get(g.Request.Context(), []byte(id))
 	if err != nil {
 		g.Error(err)
