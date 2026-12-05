@@ -123,7 +123,7 @@ var (
 	// (link_file, link_norange, link_type); outcome is ok (a torrent),
 	// created, existing or existing_mismatch (a media file stored, already
 	// stored, already stored under another name), fp_mismatch (other content
-	// under its ID: answered link_changed), a link_* code, refused (any other
+	// under its ID: answered link_changed, on link:<ID> link_norange), a link_* code, refused (any other
 	// 4xx: a ban, the stoplist, private_*, a malformed address), canceled
 	// (408: the client left) or error (5xx); door is the LINK_DOORS entry the
 	// caller's domain claim matched, other when none did; repeat is first,

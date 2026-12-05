@@ -715,6 +715,27 @@ func TestLinkNewVersionSame(t *testing.T) {
 	assert.EqualValues(t, 1, counter(t, existing)-before)
 }
 
+// The source serves other bytes under the stored size and validator: the
+// validator does not pin its content, and link_changed would send the caller
+// to link:<ID> again, to the same answer.
+func TestLinkNewVersionChangedUnderValidator(t *testing.T) {
+	h, _, ts := mediaWeb(t, probing(mediaReply(), nil), []string{"webtor.io"}, []string{"webtor.io"})
+	old := mediaID(t, linkSrc, mediaReply().GetMedia())
+	d := mediaDescriptor(linkSrc)
+	d.FP = e64
+	b, err := links.Encode(d)
+	require.NoError(t, err)
+	ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: b}, nil)
+	ts.On("PushLink", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.AlreadyExists, ""))
+	mismatch := mediaInserts("fp_mismatch", "webtor.io", "")
+	before := counter(t, mismatch)
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "link:"+old)
+	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"error":"the server of this file gives no ranges, length or version, so it cannot be played from there","code":"link_norange"}`, rec.Body.String())
+	assert.EqualValues(t, 1, counter(t, mismatch)-before)
+	ts.AssertNotCalled(t, "Files", mock.Anything, mock.Anything, mock.Anything)
+}
+
 // Every refusal comes before Probe, counted as media.
 func TestLinkNewVersionRefusals(t *testing.T) {
 	old := mediaID(t, linkSrc, mediaReply().GetMedia())

@@ -54,7 +54,7 @@ const (
 	outcomeCreated          = "created"
 	outcomeExisting         = "existing"
 	outcomeExistingMismatch = "existing_mismatch" // the same content stored under another name
-	outcomeFPMismatch       = "fp_mismatch"       // other content under the ID: answered link_changed
+	outcomeFPMismatch       = "fp_mismatch"       // other content under the ID: answered link_changed, on link:<ID> link_norange
 
 	// repeat, the label of created, existing and existing_mismatch: whether
 	// the file was inserted before, and by whom. unknown until it is counted
@@ -485,7 +485,14 @@ func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *l
 	if r, ok := rep.GetResult().(*m2tp.ProbeReply_Refusal); ok && r.Refusal.GetClass() == "none" {
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkGone)
 	}
-	return s.answerProbe(g, d.Src, true, rep, cl, note)
+	rr, err := s.answerProbe(g, d.Src, true, rep, cl, note)
+	// Other bytes under the stored size and validator: the validator does not
+	// pin the content, and link_changed would send the caller here again.
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Code == codeLinkChanged {
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkNoRange)
+	}
+	return rr, err
 }
 
 // answerProbe is what Probe's answer for norm opens: a torrent is stored as a
