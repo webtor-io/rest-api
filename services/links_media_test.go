@@ -128,23 +128,38 @@ func TestLinkMediaStartupLines(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		env   map[string]string
-		lines []string
+		lines []string // Info
+		warns []string
 		media map[string]bool
 	}{
-		{"empty", with("LINK_MEDIA_DOORS", ""), []string{"link media: off, LINK_MEDIA_DOORS is empty"}, nil},
-		{"on", with("LINK_MEDIA_DOORS", "Webtor.io"), []string{"link media: on, LINK_MEDIA_DOORS=webtor.io"}, map[string]bool{"webtor.io": true}},
-		{"links off", map[string]string{"MAGNET2TORRENT_SERVICE_HOST": "127.0.0.1", "LINK_MEDIA_DOORS": "webtor.io"}, nil, nil},
+		{"empty", with("LINK_MEDIA_DOORS", ""), []string{"link media: off, LINK_MEDIA_DOORS is empty"}, nil, nil},
+		{"on", with("LINK_MEDIA_DOORS", "Webtor.io"), []string{"link media: on, LINK_MEDIA_DOORS=webtor.io"}, nil, map[string]bool{"webtor.io": true}},
+		// A media door that is not a link door can never be reached: the line
+		// leaves it out and a warning says so.
+		{"outside LINK_DOORS", with("LINK_MEDIA_DOORS", "webtor.io,rapidapi.com"), []string{"link media: on, LINK_MEDIA_DOORS=webtor.io"},
+			[]string{"link media: rapidapi.com in LINK_MEDIA_DOORS is not in LINK_DOORS, so it can never be reached"}, map[string]bool{"webtor.io": true}},
+		{"none in LINK_DOORS", with("LINK_MEDIA_DOORS", "rapidapi.com"), []string{"link media: off, no LINK_MEDIA_DOORS entry is in LINK_DOORS"},
+			[]string{"link media: rapidapi.com in LINK_MEDIA_DOORS is not in LINK_DOORS, so it can never be reached"}, nil},
+		{"links off", map[string]string{"MAGNET2TORRENT_SERVICE_HOST": "127.0.0.1", "LINK_MEDIA_DOORS": "webtor.io"}, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			l, entries := linksFromEnv(t, c.env, NewMagnet2TorrentMock())
-			var lines []string
+			var lines, warns []string
 			for _, e := range entries {
-				if strings.HasPrefix(e.Message, "link media:") {
-					assert.Equal(t, log.InfoLevel, e.Level)
+				if !strings.HasPrefix(e.Message, "link media:") {
+					continue
+				}
+				switch e.Level {
+				case log.InfoLevel:
 					lines = append(lines, e.Message)
+				case log.WarnLevel:
+					warns = append(warns, e.Message)
+				default:
+					t.Errorf("%s: %s", e.Level, e.Message)
 				}
 			}
 			assert.Equal(t, c.lines, lines)
+			assert.Equal(t, c.warns, warns)
 			if c.lines == nil {
 				assert.Nil(t, l)
 				return

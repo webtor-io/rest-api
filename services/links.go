@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -196,10 +197,21 @@ func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
 		return nil
 	}
 	log.Infof("links: on, LINK_DOORS=%s", strings.Join(doors, ","))
-	media := splitDoors(c.String(linkMediaDoorsFlag))
-	if len(media) == 0 {
+	listed := splitDoors(c.String(linkMediaDoorsFlag))
+	var media []string // only a link door's callers reach the media check
+	for _, d := range listed {
+		if slices.Contains(doors, d) {
+			media = append(media, d)
+		} else {
+			log.Warnf("link media: %s in LINK_MEDIA_DOORS is not in LINK_DOORS, so it can never be reached", d)
+		}
+	}
+	switch {
+	case len(listed) == 0:
 		log.Info("link media: off, LINK_MEDIA_DOORS is empty")
-	} else {
+	case len(media) == 0:
+		log.Info("link media: off, no LINK_MEDIA_DOORS entry is in LINK_DOORS")
+	default:
 		log.Infof("link media: on, LINK_MEDIA_DOORS=%s", strings.Join(media, ","))
 	}
 	l := newLinks(m2t, doors)
