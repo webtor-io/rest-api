@@ -125,6 +125,11 @@ func TestLinkClipsStartupLines(t *testing.T) {
 	}{
 		{"no host", with(), []string{"clips: off, LINK_RESOLVER_SERVICE_HOST is not set"}, false},
 		{"no file", with("LINK_RESOLVER_SERVICE_HOST", "10.0.0.7"), []string{"clips: off, LINK_PLATFORMS_FILE is not set"}, false},
+		// Kill switch 3: no media door closes clips too, and the line says so.
+		{"no media door", with("LINK_RESOLVER_SERVICE_HOST", "10.0.0.7", "LINK_PLATFORMS_FILE", file, "LINK_MEDIA_DOORS", ""),
+			[]string{"clips: off, link media is off"}, false},
+		{"media door not a link door", with("LINK_RESOLVER_SERVICE_HOST", "10.0.0.7", "LINK_PLATFORMS_FILE", file, "LINK_MEDIA_DOORS", "alt.example.org"),
+			[]string{"clips: off, link media is off"}, false},
 		// Kubernetes sets LINK_RESOLVER_PORT=tcp://… beside the Service's
 		// host: it is not read, and the port stays 50051.
 		{"on", with("LINK_RESOLVER_SERVICE_HOST", "10.0.0.7", "LINK_RESOLVER_PORT", "tcp://10.0.0.7:50051", "LINK_PLATFORMS_FILE", file),

@@ -236,8 +236,8 @@ func splitDoors(s string) []string {
 
 // NewLinks is nil, links off, without magnet2torrent or without doors; it
 // says which at start, and with links on whether media files and clips are.
-// Clips need lr (nil without LINK_RESOLVER_SERVICE_HOST) and the platform
-// list.
+// Clips need lr (nil without LINK_RESOLVER_SERVICE_HOST), the platform list
+// and a media door.
 func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter, lr *LinkResolver) *Links {
 	if c.String(magnet2torrentHostFlag) == "" {
 		log.Info("links: off, MAGNET2TORRENT_SERVICE_HOST is not set")
@@ -284,6 +284,8 @@ func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter, lr *LinkResolver) *Links
 		log.Info("clips: off, LINK_RESOLVER_SERVICE_HOST is not set")
 	case path == "":
 		log.Info("clips: off, LINK_PLATFORMS_FILE is not set")
+	case len(media) == 0: // clips open at media doors only
+		log.Info("clips: off, link media is off")
 	default:
 		// Set only here: a nil *LinkResolver in l.lr would not be a nil interface.
 		l.lr, l.plats = lr, platforms.NewFile(path, nil)
