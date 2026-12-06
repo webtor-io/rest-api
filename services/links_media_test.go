@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -405,6 +406,48 @@ func TestLinkMediaDoorClosed(t *testing.T) {
 		assertNoPushLink(t, ts)
 	}
 	assert.EqualValues(t, 2, counter(t, inserts)-before)
+}
+
+// A file at a site of ours is refused link_own and never stored; a page of
+// ours with a magnet still opens as a torrent.
+func TestLinkMediaOwnHost(t *testing.T) {
+	const ownFile = "https://dl.example.org/abc/b.mp4"
+	inserts := mediaInserts("link_own", "webtor.io", "")
+	before := counter(t, inserts)
+	h, w, ts := mediaWeb(t, probing(mediaReply(), nil), []string{"webtor.io"}, []string{"webtor.io"})
+	w.links.own["example.org"] = true
+	rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), ownFile)
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+	assert.JSONEq(t, `{"error":"this file is served by this service itself: open the torrent it came from","code":"link_own"}`, rec.Body.String())
+	assertNoPushLink(t, ts)
+	assert.EqualValues(t, 1, counter(t, inserts)-before)
+
+	m := probing(&m2tp.ProbeReply{Result: &m2tp.ProbeReply_Magnet{Magnet: sintelMagnet}}, nil)
+	m.m.On("Magnet2Torrent", mock.Anything, mock.Anything, mock.Anything).Return(&m2tp.Magnet2TorrentReply{Torrent: loadSintel(t)}, nil).Maybe()
+	h, w, ts = mediaWeb(t, m, []string{"webtor.io"}, []string{"webtor.io"})
+	w.links.own["example.org"] = true
+	ts.On("Touch", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.NotFound, "not found")).Maybe()
+	ts.On("Push", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushReply{}, nil).Maybe()
+	rec = sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "https://example.org/t/1")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"id":"`+torrentID+`"`)
+}
+
+// LINK_OWN_HOSTS is read as sites, and its absence is said at start.
+func TestLinkOwnHostsFromEnv(t *testing.T) {
+	on := map[string]string{"MAGNET2TORRENT_SERVICE_HOST": "127.0.0.1", "LINK_DOORS": "webtor.io", "LINK_OWN_HOSTS": "Example.org, dl.example.net"}
+	l, entries := linksFromEnv(t, on, NewMagnet2TorrentMock())
+	require.NotNil(t, l)
+	assert.Equal(t, map[string]bool{"example.org": true, "example.net": true}, l.own)
+	assert.True(t, slices.ContainsFunc(entries, func(e *log.Entry) bool { return e.Message == "link own hosts: example.org,dl.example.net" }))
+
+	on["LINK_OWN_HOSTS"] = ""
+	l, entries = linksFromEnv(t, on, NewMagnet2TorrentMock())
+	require.NotNil(t, l)
+	assert.Empty(t, l.own)
+	assert.True(t, slices.ContainsFunc(entries, func(e *log.Entry) bool {
+		return strings.HasPrefix(e.Message, "link own hosts: none, LINK_OWN_HOSTS is empty")
+	}))
 }
 
 // The address is the user's: never in an answer or a log, and its host never

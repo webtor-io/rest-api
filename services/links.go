@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 const (
 	linkDoorsFlag      = "link-doors"
 	linkMediaDoorsFlag = "link-media-doors"
+	linkOwnHostsFlag   = "link-own-hosts"
 
 	// maxLinkLen bounds a body read as a web address; a longer one is parsed
 	// as a .torrent, as every body was before links.
@@ -95,6 +97,7 @@ const (
 	codeLinkChanged   = "link_changed"
 	codeLinkBlocked   = "link_blocked"
 	codeLinkGone      = "link_gone"
+	codeLinkOwn       = "link_own"
 )
 
 // linkTexts are the ErrorResponse.Error of the link codes: English, never the address.
@@ -118,6 +121,7 @@ var linkTexts = map[string]string{
 	codeLinkChanged:   "the file at this address has changed: open its new version",
 	codeLinkBlocked:   "this link is blocked",
 	codeLinkGone:      "the site no longer serves this file",
+	codeLinkOwn:       "this file is served by this service itself: open the torrent it came from",
 }
 
 // linkRefusals are the codes of magnet2torrent's refusal classes: class c is
@@ -148,6 +152,9 @@ type Links struct {
 	doors map[string]bool // domain claims let in, lower case
 	// mediaDoors are the doors whose callers may open a media file, lower case.
 	mediaDoors map[string]bool
+	// own are the sites (links.Site) of our own hosts: link-seeder never reads
+	// a file there, so a media file at one is refused link_own, not stored.
+	own map[string]bool
 	// probes shares one Probe between the requests for an address and pick,
 	// and keeps its answer for a minute. Only the answer: what is stored
 	// from it is stored per request, for that caller.
@@ -171,6 +178,10 @@ func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
 		Name:   linkMediaDoorsFlag,
 		Usage:  "of the link doors, those whose callers may open a direct link to a video or audio file, comma-separated; empty turns media files off",
 		EnvVar: "LINK_MEDIA_DOORS",
+	}, cli.StringFlag{
+		Name:   linkOwnHostsFlag,
+		Usage:  "our own hosts, comma-separated, as link-seeder's: a media file at their sites is refused link_own",
+		EnvVar: "LINK_OWN_HOSTS",
 	})
 }
 
@@ -220,6 +231,14 @@ func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
 	for _, d := range media {
 		l.mediaDoors[d] = true
 	}
+	if own := splitDoors(c.String(linkOwnHostsFlag)); len(own) > 0 {
+		for _, h := range own {
+			l.own[links.Site(h)] = true
+		}
+		log.Infof("link own hosts: %s", strings.Join(own, ","))
+	} else {
+		log.Info("link own hosts: none, LINK_OWN_HOSTS is empty: a file served by this service itself is stored, and link-seeder refuses to read it")
+	}
 	return l
 }
 
@@ -229,6 +248,7 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 		m2t:        m2t,
 		doors:      map[string]bool{},
 		mediaDoors: map[string]bool{},
+		own:        map[string]bool{},
 		probes: lazymap.New[*m2tp.ProbeReply](&lazymap.Config{
 			Concurrency: 10,
 			Expire:      60 * time.Second,
@@ -527,6 +547,11 @@ func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.Pro
 		note.kind = linkKindMedia
 		if !media { // the caller's door takes no media: nothing is stored, whatever m2t sent
 			return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
+		}
+		// A file of ours (a torrent's file on THP): only now, so a page of ours
+		// with a magnet still opens as a torrent.
+		if u, err := url.Parse(norm); err == nil && s.links.own[links.Site(u.Hostname())] {
+			return nil, linkError(http.StatusUnprocessableEntity, codeLinkOwn)
 		}
 		return s.storeLink(g, norm, res.Media, cl, note)
 	case *m2tp.ProbeReply_Refusal:
