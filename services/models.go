@@ -36,7 +36,7 @@ type ResourceResponse struct {
 // LinkInfo is what a web link resource tells of its source, never the
 // address: torrent-store's FilesReply.link. The JSON is web-ui's contract.
 type LinkInfo struct {
-	// Kind is direct: a video or audio file served by its address as is.
+	// Kind is direct: a video or audio file served by its address as is; clip: a clip of a platform's post.
 	Kind string `json:"kind"`
 	// Host is the host name of the source.
 	Host string `json:"host"`

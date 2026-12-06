@@ -595,6 +595,9 @@ func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *l
 	} else if err != nil {
 		return nil, s.links.storeError(err)
 	}
+	if d.K == links.KindClip {
+		return s.openClipVersion(g, id, d, cl, note)
+	}
 	if d.K != links.KindDirect {
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
 	}
@@ -611,13 +614,18 @@ func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *l
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkGone)
 	}
 	rr, err := s.answerProbe(g, d.Src, true, rep, cl, note)
-	// Other bytes under the stored size and validator: the validator does not
-	// pin the content, and link_changed would send the caller here again.
+	return rr, versionError(err)
+}
+
+// versionError is err on link:<ID>, where link_changed is link_norange: other
+// bytes under the stored size and validator, which do not pin the content,
+// and link_changed would send the caller here again.
+func versionError(err error) error {
 	var ae *apiError
 	if errors.As(err, &ae) && ae.Code == codeLinkChanged {
-		return nil, linkError(http.StatusUnprocessableEntity, codeLinkNoRange)
+		return linkError(http.StatusUnprocessableEntity, codeLinkNoRange)
 	}
-	return rr, err
+	return err
 }
 
 // answerProbe is what Probe's answer for norm opens: a torrent is stored as a

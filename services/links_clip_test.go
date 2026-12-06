@@ -619,6 +619,173 @@ func TestClipCanceled(t *testing.T) {
 	assertNoProbe(t, m)
 }
 
+// pullsClip mocks PullLink(id) with the descriptor clipDescriptor makes of c.
+func pullsClip(t *testing.T, ts *TorrentStoreClientMock, id string, c *lrp.Clip) {
+	t.Helper()
+	d, did, err := clipDescriptor(c)
+	require.NoError(t, err)
+	require.Equal(t, id, did)
+	b, err := links.Encode(d)
+	require.NoError(t, err)
+	ts.On("PullLink", mock.Anything, mock.MatchedBy(func(in *tsp.PullLinkRequest) bool {
+		return in.GetId() == id
+	}), mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: b}, nil)
+}
+
+// link:<ID> of a clip reads its post again, for the entry the descriptor
+// names, and answers the version the post serves now.
+func TestClipNewVersion(t *testing.T) {
+	webtor := []string{"webtor.io"}
+	tok := siteToken(t, "webtor.io", uidA, "")
+	newClip := clipA()
+	newClip.Etag = `"6000"`
+	_, newID, err := clipDescriptor(newClip)
+	require.NoError(t, err)
+	require.NotEqual(t, idClipA, newID)
+
+	m := probing(refusalReply("none"), nil)
+	lr := resolves(clipOut(newClip), nil)
+	h, _, ts := clipWeb(t, m, lr, webtor, webtor, platformsJSON())
+	pullsClip(t, ts, idClipA, clipA())
+	storedClip(ts, newID, "created")
+	created := clipInserts("created", "webtor.io", "unknown")
+	before := counter(t, created)
+	for range 2 {
+		rec := sendCtx(context.Background(), h, tok, "link:"+idClipA)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), `"id":"`+newID+`"`)
+	}
+	// One Resolve, keyed rc/<ID>: the second request is answered from the map.
+	calls := lr.calls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, clipPage, calls[0].GetUrl())
+	assert.Equal(t, "abc123", calls[0].GetKey())
+	assert.Zero(t, calls[0].GetItem())
+	assert.Empty(t, calls[0].GetPick())
+	assert.EqualValues(t, 2, counter(t, created)-before)
+	assertNoProbe(t, m)
+
+	t.Run("an entry of a set", func(t *testing.T) {
+		lr := resolves(refusedClip("broken"), nil)
+		h, _, ts := clipWeb(t, probing(refusalReply("none"), nil), lr, webtor, webtor, platformsJSON())
+		pullsClip(t, ts, idClipB, clipB())
+		sendCtx(context.Background(), h, tok, "link:"+idClipB)
+		calls := lr.calls()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "https://example.net/c1/42", calls[0].GetUrl())
+		assert.Equal(t, "c1/42", calls[0].GetKey())
+		assert.EqualValues(t, 2, calls[0].GetItem())
+		assert.Empty(t, calls[0].GetPick())
+	})
+
+	// The new version does not take the post insertion's answer from the
+	// map: it would be the version the post was inserted as.
+	t.Run("insert, then link:", func(t *testing.T) {
+		lr := resolves(clipOut(clipA()), nil)
+		h, _, ts := clipWeb(t, probing(refusalReply("none"), nil), lr, webtor, webtor, platformsJSON())
+		pullsClip(t, ts, idClipA, clipA())
+		storedClip(ts, idClipA, "existing")
+		for _, body := range []string{clipPage, "link:" + idClipA} {
+			rec := sendCtx(context.Background(), h, tok, body)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), `"id":"`+idClipA+`"`)
+		}
+		assert.Len(t, lr.calls(), 2)
+	})
+}
+
+// What link:<ID> of a clip refuses, counted as a clip; never a Probe.
+func TestClipNewVersionRefusals(t *testing.T) {
+	const (
+		goneJSON     = `{"error":"the site no longer serves this file","code":"link_gone"}`
+		brokenJSON   = `{"error":"clips of this site cannot be opened right now: try again later","code":"link_clip_broken"}`
+		platformJSON = `{"error":"links to video services are not opened","code":"link_platform"}`
+	)
+	changed := clipA()
+	changed.Fp = strings.Repeat("e", 64)
+	type row struct {
+		name       string
+		rep        *lrp.ResolveReply
+		list       string // the platform list; "": platformsJSON()
+		noResolver bool
+		was        *lrp.Clip // what PullLink answers for every ID, PushLink AlreadyExists; nil: clip A for idClipA
+		status     int
+		json       string
+		outcome    string
+		retryAfter string
+		resolved   bool // Resolve is called
+	}
+	var rows []row
+	for _, c := range []string{"unavailable", "login", "geo", "unsupported"} {
+		rows = append(rows, row{name: c, rep: refusedClip(c), status: 422, json: goneJSON, outcome: "link_gone", resolved: true})
+	}
+	rows = append(rows,
+		row{name: "rate_limited", rep: refusedClip("rate_limited"), status: 429, outcome: "link_busy", retryAfter: "900", resolved: true,
+			json: `{"error":"busy: try again in a minute","code":"link_busy"}`},
+		row{name: "broken", rep: refusedClip("broken"), status: 422, json: brokenJSON, outcome: "link_clip_broken", resolved: true},
+		// With a key the resolver answers the entry: candidates break the contract.
+		row{name: "candidates", rep: &lrp.ResolveReply{Result: &lrp.ResolveReply_Candidates{Candidates: &lrp.ClipCandidates{
+			Items: []*lrp.ClipCandidate{{Title: "First"}, {Title: "Second"}}}}}, status: 422, json: brokenJSON, outcome: "link_clip_broken", resolved: true},
+		row{name: "changed under its version", rep: clipOut(clipA()), was: changed, status: 422, outcome: "fp_mismatch", resolved: true,
+			json: `{"error":"the server of this file gives no ranges, length or version, so it cannot be played from there","code":"link_norange"}`},
+		row{name: "off for this door", rep: clipOut(clipA()), list: platformsJSON("alt.example.org"), status: 422, json: platformJSON, outcome: "link_platform"},
+		row{name: "no resolver", rep: clipOut(clipA()), noResolver: true, status: 422, json: platformJSON, outcome: "link_platform"},
+	)
+	for _, c := range rows {
+		t.Run(c.name, func(t *testing.T) {
+			m := probing(refusalReply("none"), nil)
+			lr := resolves(c.rep, nil)
+			var given *resolving
+			if !c.noResolver {
+				given = lr
+			}
+			webtor := []string{"webtor.io"}
+			h, _, ts := clipWeb(t, m, given, webtor, webtor, cmp.Or(c.list, platformsJSON()))
+			if c.was != nil { // the first pull is link:<ID>'s, the second storeDescriptor's after AlreadyExists
+				d, _, err := clipDescriptor(c.was)
+				require.NoError(t, err)
+				b, err := links.Encode(d)
+				require.NoError(t, err)
+				ts.On("PushLink", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.AlreadyExists, ""))
+				ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: b}, nil)
+			} else {
+				pullsClip(t, ts, idClipA, clipA())
+				storedClip(ts, idClipA, "existing") // what a refusal must not reach
+			}
+			inserts := clipInserts(c.outcome, "webtor.io", "")
+			before := counter(t, inserts)
+			rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "link:"+idClipA)
+			require.Equal(t, c.status, rec.Code, rec.Body.String())
+			assert.JSONEq(t, c.json, rec.Body.String())
+			assert.Equal(t, c.retryAfter, rec.Header().Get("Retry-After"))
+			assert.EqualValues(t, 1, counter(t, inserts)-before)
+			if c.resolved {
+				assert.Len(t, lr.calls(), 1)
+			} else {
+				assert.Empty(t, lr.calls())
+			}
+			if c.was == nil {
+				assertNoPushLink(t, ts)
+			}
+			assertNoProbe(t, m)
+		})
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		webtor := []string{"webtor.io"}
+		h, _, ts := clipWeb(t, probing(refusalReply("none"), nil), resolves(clipOut(clipA()), nil), webtor, webtor, platformsJSON())
+		pullsClip(t, ts, idClipA, clipA())
+		inserts := clipInserts("canceled", "webtor.io", "")
+		before := counter(t, inserts)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := sendCtx(ctx, h, siteToken(t, "webtor.io", "", ""), "link:"+idClipA)
+		assert.Equal(t, http.StatusRequestTimeout, rec.Code, rec.Body.String())
+		assert.EqualValues(t, 1, counter(t, inserts)-before)
+		assertNoPushLink(t, ts)
+	})
+}
+
 // The post's address is the user's: never in an answer, and its host never in a log.
 func TestClipNoAddressInAnswerOrLog(t *testing.T) {
 	const addr = "https://video.example.org/p/secret-key?s=secret-query"
@@ -630,31 +797,41 @@ func TestClipNoAddressInAnswerOrLog(t *testing.T) {
 	secret.Page, secret.Key = "https://video.example.org/p/secret-key", "secret-key"
 	d, id, err := clipDescriptor(secret)
 	require.NoError(t, err)
+	was, err := links.Encode(d)
+	require.NoError(t, err)
 	d.FP = strings.Repeat("e", 64)
 	changed, err := links.Encode(d)
 	require.NoError(t, err)
+	// pulled mocks PullLink → secret's descriptor, for link:<ID>.
+	pulled := func(ts *TorrentStoreClientMock) {
+		ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: was}, nil)
+	}
 	for _, c := range []struct {
 		name   string
 		rep    *lrp.ResolveReply
 		err    error
 		setup  func(ts *TorrentStoreClientMock)
 		status int
+		body   string // "": addr
 	}{
-		{"created", clipOut(secret), nil, func(ts *TorrentStoreClientMock) { storedClip(ts, id, "created") }, 200},
-		{"broken", refusedClip("broken"), nil, func(*TorrentStoreClientMock) {}, 422},
+		{"created", clipOut(secret), nil, func(ts *TorrentStoreClientMock) { storedClip(ts, id, "created") }, 200, ""},
+		{"broken", refusedClip("broken"), nil, func(*TorrentStoreClientMock) {}, 422, ""},
 		{"busy 12", nil, infoErrMeta(codes.ResourceExhausted, "link-resolver", "resolver_busy", map[string]string{"retry_after": "12"}),
-			func(*TorrentStoreClientMock) {}, 429},
-		{"unavailable", nil, status.Error(codes.Unavailable, addr), func(*TorrentStoreClientMock) {}, 503},
+			func(*TorrentStoreClientMock) {}, 429, ""},
+		{"unavailable", nil, status.Error(codes.Unavailable, addr), func(*TorrentStoreClientMock) {}, 503, ""},
 		{"link_changed", clipOut(secret), nil, func(ts *TorrentStoreClientMock) {
 			ts.On("PushLink", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.AlreadyExists, addr))
 			ts.On("PullLink", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PullLinkReply{Descriptor_: changed}, nil)
-		}, 422},
+		}, 422, ""},
+		// link:<ID>: the page comes from the stored descriptor.
+		{"link: created", clipOut(secret), nil, func(ts *TorrentStoreClientMock) { pulled(ts); storedClip(ts, id, "existing") }, 200, "link:" + id},
+		{"link: gone", refusedClip("unavailable"), nil, pulled, 422, "link:" + id},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			webtor := []string{"webtor.io"}
 			_, w, ts := clipWeb(t, probing(refusalReply("none"), nil), resolves(c.rep, c.err), webtor, webtor, platformsJSON())
 			c.setup(ts)
-			rec, texts := postLogged(t, w, hook, siteToken(t, "webtor.io", "", ""), addr)
+			rec, texts := postLogged(t, w, hook, siteToken(t, "webtor.io", "", ""), cmp.Or(c.body, addr))
 			require.Equal(t, c.status, rec.Code, rec.Body.String())
 			for i, s := range texts {
 				assert.NotContains(t, s, "secret-key")

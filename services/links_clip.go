@@ -15,6 +15,7 @@ import (
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/webtor-io/lazymap"
+	"github.com/webtor-io/link-resolver/platforms"
 	lrp "github.com/webtor-io/link-resolver/proto"
 	"github.com/webtor-io/torrent-store/links"
 	"google.golang.org/grpc/codes"
@@ -57,16 +58,26 @@ func (s *Web) storeClip(g *gin.Context, c *lrp.Clip, cl callerClaims, note *link
 // and the platform list are there, the door takes media files, and an enabled
 // rule covers norm's host and serves the door.
 func (l *Links) clipsAt(norm string, cl callerClaims) bool {
-	door := strings.ToLower(cl.Domain)
-	if l.lr == nil || l.plats == nil || !l.mediaDoors[door] {
-		return false
-	}
 	u, err := url.Parse(norm)
 	if err != nil {
 		return false
 	}
-	r, ok := l.plats.Match(u.Hostname())
-	return ok && (len(r.Doors) == 0 || slices.ContainsFunc(r.Doors, func(d string) bool { return strings.EqualFold(d, door) }))
+	r, ok := l.plats.Match(u.Hostname()) // a nil list has no rule
+	return ok && l.clipsBy(r, cl)
+}
+
+// clipsOf is clipsAt for the enabled rule named plat: link:<ID> of a clip.
+func (l *Links) clipsOf(plat string, cl callerClaims) bool {
+	r, ok := l.plats.Rule(plat)
+	return ok && l.clipsBy(r, cl)
+}
+
+// clipsBy reports whether the caller's door opens clips under the enabled
+// rule r: link-resolver is there, the door takes media files and r serves it.
+func (l *Links) clipsBy(r platforms.Rule, cl callerClaims) bool {
+	door := strings.ToLower(cl.Domain)
+	return l.lr != nil && l.mediaDoors[door] &&
+		(len(r.Doors) == 0 || slices.ContainsFunc(r.Doors, func(d string) bool { return strings.EqualFold(d, door) }))
 }
 
 // mediaPath reports whether norm's path ends in the extension of a video or
@@ -190,4 +201,31 @@ func (s *Web) openClip(g *gin.Context, norm, pick string, cl callerClaims, note 
 	}
 	rr, err = s.answerResolve(g, rep, cl, note)
 	return rr, true, err
+}
+
+// openClipVersion answers link:<ID> of the clip d: its post is read again for
+// the entry d names, past the map's answer to the post's address, and what it
+// serves now is opened as a posted clip would be. The page goes to Resolve only.
+func (s *Web) openClipVersion(g *gin.Context, id string, d *links.Descriptor, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+	note.kind = linkKindClip
+	if !s.links.clipsOf(d.Plat, cl) {
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkPlatform)
+	}
+	// Keyed by the ID, as Probe on link:<ID> of a file.
+	rep, err := s.links.resolve("rc/"+id, &lrp.ResolveRequest{Url: d.Page, Key: d.Key, Item: int32(d.Item)})
+	if g.Request.Context().Err() != nil {
+		return nil, errLinkCanceled
+	}
+	if err != nil {
+		return nil, resolveError(err)
+	}
+	switch rep.GetRefusal().GetClass() {
+	case "unavailable", "login", "geo", "unsupported":
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkGone)
+	}
+	if rep.GetCandidates() != nil { // with a key the resolver answers its entry: not the contract
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkClipBroken)
+	}
+	rr, err := s.answerResolve(g, rep, cl, note)
+	return rr, versionError(err)
 }
