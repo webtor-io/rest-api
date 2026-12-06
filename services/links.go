@@ -49,7 +49,7 @@ const (
 	// back in its answer, ahead of ours.
 	linkResolveTimeout = 45 * time.Second
 	// clipBreakerRetryAfter is link-resolver's breaker window, in seconds: the
-	// Retry-After of a platform that limits or refuses us, and the most a
+	// Retry-After of a platform that limits us (rate_limited), and the most a
 	// resolver's retry_after is taken for.
 	clipBreakerRetryAfter = 900
 

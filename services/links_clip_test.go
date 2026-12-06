@@ -309,7 +309,8 @@ func TestClipOutcomes(t *testing.T) {
 		return infoErrMeta(codes.ResourceExhausted, "link-resolver", reason, md)
 	}
 	var rows []row
-	for _, c := range []string{"unavailable", "login", "geo"} {
+	// Ruling R18: refused opens no breaker by itself, so it is no 429.
+	for _, c := range []string{"unavailable", "login", "geo", "refused"} {
 		rows = append(rows, row{name: c, rep: refusedClip(c), status: 422, body: unavailableJSON, outcome: "link_clip_unavailable"})
 	}
 	rows = append(rows, row{name: "no_format", rep: refusedClip("no_format"), status: 422, outcome: "link_clip_noformat",
@@ -325,9 +326,7 @@ func TestClipOutcomes(t *testing.T) {
 	for _, c := range []string{"network", "timeout"} {
 		rows = append(rows, row{name: c, rep: refusedClip(c), status: 422, body: timeoutJSON, outcome: "link_timeout"})
 	}
-	for _, c := range []string{"rate_limited", "refused"} {
-		rows = append(rows, row{name: c, rep: refusedClip(c), status: 429, body: busyJSON, outcome: "link_busy", retryAfter: "900"})
-	}
+	rows = append(rows, row{name: "rate_limited", rep: refusedClip("rate_limited"), status: 429, body: busyJSON, outcome: "link_busy", retryAfter: "900"})
 	for _, c := range []struct {
 		name string
 		err  error
@@ -722,6 +721,9 @@ func TestClipNewVersionRefusals(t *testing.T) {
 	rows = append(rows,
 		row{name: "rate_limited", rep: refusedClip("rate_limited"), status: 429, outcome: "link_busy", retryAfter: "900", resolved: true,
 			json: `{"error":"busy: try again in a minute","code":"link_busy"}`},
+		// Ruling R18: as on a post, refused is the clip's, not a busy platform.
+		row{name: "refused", rep: refusedClip("refused"), status: 422, outcome: "link_clip_unavailable", resolved: true,
+			json: `{"error":"this clip is not available without signing in to the site, or it was removed","code":"link_clip_unavailable"}`},
 		row{name: "broken", rep: refusedClip("broken"), status: 422, json: brokenJSON, outcome: "link_clip_broken", resolved: true},
 		// With a key the resolver answers the entry: candidates break the contract.
 		row{name: "candidates", rep: &lrp.ResolveReply{Result: &lrp.ResolveReply_Candidates{Candidates: &lrp.ClipCandidates{

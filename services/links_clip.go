@@ -143,7 +143,9 @@ func resolveError(err error) error {
 // behind a sign-in, is wrong for a clip.
 func clipRefusal(class string) *apiError {
 	switch class {
-	case "unavailable", "login", "geo":
+	// refused, a 401/403 of the platform, opens no breaker by itself: the post
+	// is closed to us, and a retry gets the same answer (ruling R18).
+	case "unavailable", "login", "geo", "refused":
 		return linkError(http.StatusUnprocessableEntity, codeLinkClipUnavailable)
 	case "no_format":
 		return linkError(http.StatusUnprocessableEntity, codeLinkClipNoFormat)
@@ -155,7 +157,7 @@ func clipRefusal(class string) *apiError {
 		return linkError(http.StatusUnprocessableEntity, codeLinkLocal)
 	case "network", "timeout":
 		return linkError(http.StatusUnprocessableEntity, codeLinkTimeout)
-	case "rate_limited", "refused": // the platform's: its breaker opens for the window
+	case "rate_limited": // the platform's: its breaker opens for the window
 		e := linkError(http.StatusTooManyRequests, codeLinkBusy)
 		e.RetryAfter = clipBreakerRetryAfter
 		return e
