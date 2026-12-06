@@ -119,10 +119,11 @@ var (
 	}, []string{"outcome"})
 
 	// Web addresses posted to POST /resource/ (postLink), by what they opened:
-	// kind is torrent, or media for a media file and the refusals about one
-	// (link_file, link_norange, link_type); outcome is ok (a torrent),
-	// created, existing or existing_mismatch (a media file stored, already
-	// stored, already stored under another name), fp_mismatch (other content
+	// kind is torrent, media for a media file and the refusals about one
+	// (link_file, link_norange, link_type), or clip for a clip of a
+	// platform's post and the refusals about one; outcome is ok (a torrent),
+	// created, existing or existing_mismatch (a media file or clip stored,
+	// already stored, already stored under another name), fp_mismatch (other content
 	// under its ID: answered link_changed, on link:<ID> link_norange), a link_* code, refused (any other
 	// 4xx: a ban, the stoplist, private_*, a malformed address), canceled
 	// (408: the client left) or error (5xx); door is the LINK_DOORS entry the

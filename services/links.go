@@ -52,9 +52,10 @@ const (
 
 	linkKindTorrent = "torrent"
 	linkKindMedia   = "media" // a media file, and the refusals that are about one
+	linkKindClip    = "clip"  // a clip of a platform's post, and the refusals that are about one
 	linkDoorOther   = "other" // the door label of a domain claim no door matched
 
-	// Outcomes of a media file: the store's answer to PushLink, or what the
+	// Outcomes of a media file or clip: the store's answer to PushLink, or what the
 	// descriptor stored under the same ID says (AlreadyExists).
 	outcomeCreated          = "created"
 	outcomeExisting         = "existing"
@@ -100,6 +101,10 @@ const (
 	codeLinkBlocked   = "link_blocked"
 	codeLinkGone      = "link_gone"
 	codeLinkOwn       = "link_own"
+	// link-resolver's refusals of a clip; not magnet2torrent classes.
+	codeLinkClipUnavailable = "link_clip_unavailable"
+	codeLinkClipNoFormat    = "link_clip_noformat"
+	codeLinkClipBroken      = "link_clip_broken"
 )
 
 // linkTexts are the ErrorResponse.Error of the link codes: English, never the address.
@@ -124,6 +129,10 @@ var linkTexts = map[string]string{
 	codeLinkBlocked:   "this link is blocked",
 	codeLinkGone:      "the site no longer serves this file",
 	codeLinkOwn:       "this file is served by this service itself: open the torrent it came from",
+
+	codeLinkClipUnavailable: "this clip is not available without signing in to the site, or it was removed",
+	codeLinkClipNoFormat:    "this clip has no single file that can be played from the site",
+	codeLinkClipBroken:      "clips of this site cannot be opened right now: try again later",
 }
 
 // linkRefusals are the codes of magnet2torrent's refusal classes: class c is
@@ -283,10 +292,10 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 		l.doors[d] = true
 	}
 	// Every series at 0 from the start: increase() reads a series' first
-	// sample as its baseline. Both kinds take every outcome: a torrent is
+	// sample as its baseline. Every kind takes every outcome: a torrent is
 	// never created, and its series stay at 0.
 	for _, door := range append([]string{linkDoorOther}, doors...) {
-		for _, kind := range []string{linkKindTorrent, linkKindMedia} {
+		for _, kind := range []string{linkKindTorrent, linkKindMedia, linkKindClip} {
 			for _, outcome := range []string{outcomeOK, outcomeRefused, outcomeCanceled, outcomeError, outcomeFPMismatch} {
 				linkInsertTotal.WithLabelValues(kind, outcome, door, "")
 			}

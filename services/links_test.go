@@ -506,9 +506,9 @@ func TestLinkWithoutProbeIsDoor(t *testing.T) {
 	assert.EqualValues(t, 2, counter(t, errs)-before)
 }
 
-// linkSeries lists the torrent series of restapi_link_insert_total of door:
-// the outcome, and "/" and the repeat when it has one.
-func linkSeries(t *testing.T, door string) []string {
+// linkSeriesOf lists the series of restapi_link_insert_total of kind and
+// door: the outcome, and "/" and the repeat when it has one.
+func linkSeriesOf(t *testing.T, kind, door string) []string {
 	t.Helper()
 	mfs, err := prometheus.DefaultGatherer.Gather()
 	require.NoError(t, err)
@@ -522,7 +522,7 @@ func linkSeries(t *testing.T, door string) []string {
 			for _, p := range m.GetLabel() {
 				l[p.GetName()] = p.GetValue()
 			}
-			if l["door"] == door && l["kind"] == "torrent" {
+			if l["door"] == door && l["kind"] == kind {
 				assert.Zero(t, m.GetCounter().GetValue())
 				s := l["outcome"]
 				if l["repeat"] != "" {
@@ -538,16 +538,22 @@ func linkSeries(t *testing.T, door string) []string {
 func TestLinkInsertMetric(t *testing.T) {
 	// A door no other test (and no earlier -count run) uses: its series exist from newLinks on, at 0.
 	door := strconv.FormatInt(time.Now().UnixNano(), 36) + ".example.org"
-	assert.Empty(t, linkSeries(t, door))
+	kinds := []string{"torrent", "media", "clip"}
+	for _, kind := range kinds {
+		assert.Empty(t, linkSeriesOf(t, kind, door))
+	}
 	m := probing(refusalReply("none"), nil)
 	h, _, _ := linkWeb(t, m, "webtor.io", door)
-	assert.ElementsMatch(t, []string{"ok", "refused", "canceled", "error", "fp_mismatch",
-		"created/first", "created/self", "created/other", "created/unknown",
-		"existing/first", "existing/self", "existing/other", "existing/unknown",
-		"existing_mismatch/first", "existing_mismatch/self", "existing_mismatch/other", "existing_mismatch/unknown",
-		"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
-		"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
-		"link_norange", "link_type", "link_changed", "link_blocked", "link_gone", "link_own"}, linkSeries(t, door))
+	for _, kind := range kinds {
+		assert.ElementsMatch(t, []string{"ok", "refused", "canceled", "error", "fp_mismatch",
+			"created/first", "created/self", "created/other", "created/unknown",
+			"existing/first", "existing/self", "existing/other", "existing/unknown",
+			"existing_mismatch/first", "existing_mismatch/self", "existing_mismatch/other", "existing_mismatch/unknown",
+			"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
+			"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
+			"link_norange", "link_type", "link_changed", "link_blocked", "link_gone", "link_own",
+			"link_clip_unavailable", "link_clip_noformat", "link_clip_broken"}, linkSeriesOf(t, kind, door), kind)
+	}
 
 	none, closed := linkInserts("link_none", "webtor.io"), linkInserts("link_door", "other")
 	noneBefore, closedBefore := counter(t, none), counter(t, closed)
