@@ -114,7 +114,7 @@ func TestLinksOffKeepsOldRefusal(t *testing.T) {
 // set; it returns the Links and what was logged.
 func linksFromEnv(t *testing.T, env map[string]string, m2t Magnet2TorrentGetter) (*Links, []*log.Entry) {
 	t.Helper()
-	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS"} {
+	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS", "LINK_OWN_HOSTS"} {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
 	}
@@ -546,7 +546,7 @@ func TestLinkInsertMetric(t *testing.T) {
 		"existing_mismatch/first", "existing_mismatch/self", "existing_mismatch/other", "existing_mismatch/unknown",
 		"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
 		"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
-		"link_norange", "link_type", "link_changed", "link_blocked", "link_gone"}, linkSeries(t, door))
+		"link_norange", "link_type", "link_changed", "link_blocked", "link_gone", "link_own"}, linkSeries(t, door))
 
 	none, closed := linkInserts("link_none", "webtor.io"), linkInserts("link_door", "other")
 	noneBefore, closedBefore := counter(t, none), counter(t, closed)
