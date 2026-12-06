@@ -22,6 +22,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	"github.com/webtor-io/lazymap"
+	"github.com/webtor-io/link-resolver/platforms"
 	m2tp "github.com/webtor-io/magnet2torrent/proto"
 	"github.com/webtor-io/torrent-store/links"
 	"google.golang.org/grpc/codes"
@@ -32,6 +33,7 @@ const (
 	linkDoorsFlag      = "link-doors"
 	linkMediaDoorsFlag = "link-media-doors"
 	linkOwnHostsFlag   = "link-own-hosts"
+	linkPlatformsFlag  = "link-platforms-file"
 
 	// maxLinkLen bounds a body read as a web address; a longer one is parsed
 	// as a .torrent, as every body was before links.
@@ -167,6 +169,10 @@ type Links struct {
 	// rdb and repeatKey (EXPORT_API_SECRET) make the repeat label; see repeatOf.
 	rdb       redis.UniversalClient
 	repeatKey []byte
+	// lr and plats are link-resolver and the clip platform list, both nil
+	// with clips off.
+	lr    LinkResolverGetter
+	plats *platforms.File
 }
 
 func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
@@ -182,6 +188,10 @@ func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
 		Name:   linkOwnHostsFlag,
 		Usage:  "our own hosts, comma-separated, as link-seeder's: a media file at their sites is refused link_own",
 		EnvVar: "LINK_OWN_HOSTS",
+	}, cli.StringFlag{
+		Name:   linkPlatformsFlag,
+		Usage:  "the clip platform list, re-read every 30s; empty turns clips off",
+		EnvVar: "LINK_PLATFORMS_FILE",
 	})
 }
 
@@ -197,8 +207,10 @@ func splitDoors(s string) []string {
 }
 
 // NewLinks is nil, links off, without magnet2torrent or without doors; it
-// says which at start, and with links on whether media files are.
-func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
+// says which at start, and with links on whether media files and clips are.
+// Clips need lr (nil without LINK_RESOLVER_SERVICE_HOST) and the platform
+// list.
+func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter, lr *LinkResolver) *Links {
 	if c.String(magnet2torrentHostFlag) == "" {
 		log.Info("links: off, MAGNET2TORRENT_SERVICE_HOST is not set")
 		return nil
@@ -238,6 +250,17 @@ func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
 		log.Infof("link own hosts: %s", strings.Join(own, ","))
 	} else {
 		log.Info("link own hosts: none, LINK_OWN_HOSTS is empty: a file served by this service itself is stored, and link-seeder refuses to read it")
+	}
+	switch path := c.String(linkPlatformsFlag); {
+	case lr == nil:
+		log.Info("clips: off, LINK_RESOLVER_SERVICE_HOST is not set")
+	case path == "":
+		log.Info("clips: off, LINK_PLATFORMS_FILE is not set")
+	default:
+		// Set only here: a nil *LinkResolver in l.lr would not be a nil interface.
+		l.lr, l.plats = lr, platforms.NewFile(path, nil)
+		log.Infof("clips: on, link-resolver %s:%d, platforms %s re-read every %s", lr.host, lr.port, path, platforms.Reload)
+		l.plats.Enabled() // read the list now, so its line comes at start
 	}
 	return l
 }

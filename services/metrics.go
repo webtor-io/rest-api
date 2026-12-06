@@ -167,6 +167,7 @@ const (
 	upstreamTorrentStore     = "torrent-store"
 	upstreamMagnet2Torrent   = "magnet2torrent"
 	upstreamTorrentHTTPProxy = "torrent-http-proxy"
+	upstreamLinkResolver     = "link-resolver"
 )
 
 // Outcome values. A bounded set: the label must never carry an error text.

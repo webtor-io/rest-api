@@ -114,7 +114,8 @@ func TestLinksOffKeepsOldRefusal(t *testing.T) {
 // set; it returns the Links and what was logged.
 func linksFromEnv(t *testing.T, env map[string]string, m2t Magnet2TorrentGetter) (*Links, []*log.Entry) {
 	t.Helper()
-	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS", "LINK_OWN_HOSTS"} {
+	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS", "LINK_OWN_HOSTS",
+		"LINK_RESOLVER_SERVICE_HOST", "LINK_RESOLVER_SERVICE_PORT", "LINK_RESOLVER_PORT", "LINK_PLATFORMS_FILE"} {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
 	}
@@ -125,9 +126,9 @@ func linksFromEnv(t *testing.T, env map[string]string, m2t Magnet2TorrentGetter)
 	hook := test.NewGlobal()
 	var l *Links
 	app := cli.NewApp()
-	app.Flags = RegisterLinkFlags(RegisterMagnet2TorrentFlags(nil))
+	app.Flags = RegisterLinkFlags(RegisterLinkResolverFlags(RegisterMagnet2TorrentFlags(nil)))
 	app.Action = func(ctx *cli.Context) error {
-		l = NewLinks(ctx, m2t)
+		l = NewLinks(ctx, m2t, NewLinkResolver(ctx))
 		return nil
 	}
 	require.NoError(t, app.Run([]string{"rest-api"}))
