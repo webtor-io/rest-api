@@ -169,6 +169,12 @@ var (
 	clipPickRe = regexp.MustCompile("^(0|1?[0-9])$")
 )
 
+// linkInsertBudget bounds what one insertion waits on Resolve and Probe
+// together, the maps' queues included: one after the other they end within
+// web-ui's 60 s wait (rulings R3, R22), with time left to store what they
+// found. A var for tests.
+var linkInsertBudget = 55 * time.Second
+
 func linkError(status int, code string) *apiError {
 	return &apiError{Status: status, Code: code, Msg: linkTexts[code]}
 }
@@ -420,8 +426,9 @@ func linkProbeKey(norm, pick string, media bool) string {
 	return key
 }
 
-// probe is magnet2torrent's answer to in, shared by the requests for key.
-func (l *Links) probe(key string, in *m2tp.ProbeRequest) (*m2tp.ProbeReply, error) {
+// probe is magnet2torrent's answer to in, shared by the requests for key; it
+// ends at the deadline of the insertion that starts it at the latest.
+func (l *Links) probe(key string, in *m2tp.ProbeRequest, deadline time.Time) (*m2tp.ProbeReply, error) {
 	return l.probes.Get(key, func() (*m2tp.ProbeReply, error) {
 		cl, err := l.m2t.Get()
 		if err != nil {
@@ -431,6 +438,8 @@ func (l *Links) probe(key string, in *m2tp.ProbeRequest) (*m2tp.ProbeReply, erro
 		// when the request that started it goes away.
 		ctx, cancel := context.WithTimeout(context.Background(), linkProbeTimeout)
 		defer cancel()
+		ctx, cancelBudget := context.WithDeadline(ctx, deadline)
+		defer cancelBudget()
 		return cl.Probe(ctx, in)
 	})
 }
@@ -517,8 +526,9 @@ func (l *Links) admit(cl callerClaims, fileOnly bool) (media bool, err error) {
 // before Probe; an infohash pick there is a torrent of the post, picked from
 // Probe's link_several after Resolve found no clip, and goes to Probe alone.
 func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+	deadline := time.Now().Add(linkInsertBudget)
 	if len(body) >= len(linkIDPrefix) && strings.EqualFold(body[:len(linkIDPrefix)], linkIDPrefix) {
-		return s.openNewVersion(g, body[len(linkIDPrefix):], cl, note)
+		return s.openNewVersion(g, body[len(linkIDPrefix):], cl, note, deadline)
 	}
 	norm, err := links.Normalize(body)
 	if errors.Is(err, links.ErrSigned) {
@@ -545,19 +555,22 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 		// it was before clips. Resolve only when Probe answers no media file;
 		// the probe map keeps that answer for the Probe after unsupported.
 		if pick == "" && mediaPath(norm) {
-			rep, err := s.probeLink(g, norm, pick, media)
+			rep, err := s.probeLink(g, norm, pick, media, deadline)
 			if err != nil {
 				return nil, err
 			}
-			if rep.GetMedia() != nil {
+			// A source that did not answer in time is answered so, not passed
+			// on to Resolve past the budget (ruling R22). m2t has no network
+			// class: a failed connection is its timeout too.
+			if rep.GetMedia() != nil || rep.GetRefusal().GetClass() == "timeout" {
 				return s.answerProbe(g, norm, media, rep, cl, note)
 			}
 		}
-		if rr, handled, err := s.openClip(g, norm, pick, cl, note); handled {
+		if rr, handled, err := s.openClip(g, norm, pick, cl, note, deadline); handled {
 			return rr, err
 		}
 	}
-	rep, err := s.probeLink(g, norm, pick, media)
+	rep, err := s.probeLink(g, norm, pick, media, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -565,8 +578,8 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 }
 
 // probeLink is Probe's answer for norm and pick, or what its failure answers.
-func (s *Web) probeLink(g *gin.Context, norm, pick string, media bool) (*m2tp.ProbeReply, error) {
-	rep, err := s.links.probe(linkProbeKey(norm, pick, media), &m2tp.ProbeRequest{Url: norm, Pick: pick, Media: media})
+func (s *Web) probeLink(g *gin.Context, norm, pick string, media bool, deadline time.Time) (*m2tp.ProbeReply, error) {
+	rep, err := s.links.probe(linkProbeKey(norm, pick, media), &m2tp.ProbeRequest{Url: norm, Pick: pick, Media: media}, deadline)
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
 	}
@@ -582,7 +595,7 @@ func (s *Web) probeLink(g *gin.Context, norm, pick string, media bool) (*m2tp.Pr
 // No record, or a source that answers none (404, 410 or a page without a
 // magnet), is link_gone: the file is no longer there. The address goes to
 // Probe and into the new version's descriptor only.
-func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *linkNote, deadline time.Time) (*ResourceResponse, error) {
 	note.kind = linkKindMedia
 	id = strings.ToLower(strings.TrimSpace(id))
 	if !links.Is(id) {
@@ -598,14 +611,14 @@ func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *l
 		return nil, s.links.storeError(err)
 	}
 	if d.K == links.KindClip {
-		return s.openClipVersion(g, id, d, cl, note)
+		return s.openClipVersion(g, id, d, cl, note, deadline)
 	}
 	if d.K != links.KindDirect {
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
 	}
 	// Keyed by the ID, not the address: within the minute the map keeps an
 	// insertion's answer, that answer is the version this request moves past.
-	rep, err := s.links.probe("r/"+id, &m2tp.ProbeRequest{Url: d.Src, Media: true})
+	rep, err := s.links.probe("r/"+id, &m2tp.ProbeRequest{Url: d.Src, Media: true}, deadline)
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
 	}

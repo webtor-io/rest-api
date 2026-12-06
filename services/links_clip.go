@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
@@ -99,8 +100,9 @@ func clipResolveKey(norm, pick string) string {
 	return "c/" + hex.EncodeToString(sum[:]) + "/" + pick
 }
 
-// resolve is link-resolver's answer to in, shared by the requests for key.
-func (l *Links) resolve(key string, in *lrp.ResolveRequest) (*lrp.ResolveReply, error) {
+// resolve is link-resolver's answer to in, shared by the requests for key; it
+// ends at the deadline of the insertion that starts it at the latest.
+func (l *Links) resolve(key string, in *lrp.ResolveRequest, deadline time.Time) (*lrp.ResolveReply, error) {
 	return l.resolves.Get(key, func() (*lrp.ResolveReply, error) {
 		cl, err := l.lr.Get()
 		if err != nil {
@@ -110,6 +112,8 @@ func (l *Links) resolve(key string, in *lrp.ResolveRequest) (*lrp.ResolveReply, 
 		// when the request that started it goes away.
 		ctx, cancel := context.WithTimeout(context.Background(), linkResolveTimeout)
 		defer cancel()
+		ctx, cancelBudget := context.WithDeadline(ctx, deadline)
+		defer cancelBudget()
 		return cl.Resolve(ctx, in)
 	})
 }
@@ -185,8 +189,8 @@ func (s *Web) answerResolve(g *gin.Context, rep *lrp.ResolveReply, cl callerClai
 // openClip answers the post at norm through Resolve; handled is false when
 // the post has no clip (unsupported) and the address goes to Probe, as one
 // off the list: a post with a magnet opens its torrent.
-func (s *Web) openClip(g *gin.Context, norm, pick string, cl callerClaims, note *linkNote) (rr *ResourceResponse, handled bool, err error) {
-	rep, err := s.links.resolve(clipResolveKey(norm, pick), &lrp.ResolveRequest{Url: norm, Pick: pick})
+func (s *Web) openClip(g *gin.Context, norm, pick string, cl callerClaims, note *linkNote, deadline time.Time) (rr *ResourceResponse, handled bool, err error) {
+	rep, err := s.links.resolve(clipResolveKey(norm, pick), &lrp.ResolveRequest{Url: norm, Pick: pick}, deadline)
 	gone := g.Request.Context().Err() != nil
 	unsupported := err == nil && rep.GetRefusal().GetClass() == "unsupported"
 	if !gone && unsupported && pick == "" {
@@ -208,13 +212,13 @@ func (s *Web) openClip(g *gin.Context, norm, pick string, cl callerClaims, note 
 // openClipVersion answers link:<ID> of the clip d: its post is read again for
 // the entry d names, past the map's answer to the post's address, and what it
 // serves now is opened as a posted clip would be. The page goes to Resolve only.
-func (s *Web) openClipVersion(g *gin.Context, id string, d *links.Descriptor, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+func (s *Web) openClipVersion(g *gin.Context, id string, d *links.Descriptor, cl callerClaims, note *linkNote, deadline time.Time) (*ResourceResponse, error) {
 	note.kind = linkKindClip
 	if !s.links.clipsOf(d.Plat, cl) {
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkPlatform)
 	}
 	// Keyed by the ID, as Probe on link:<ID> of a file.
-	rep, err := s.links.resolve("rc/"+id, &lrp.ResolveRequest{Url: d.Page, Key: d.Key, Item: int32(d.Item)})
+	rep, err := s.links.resolve("rc/"+id, &lrp.ResolveRequest{Url: d.Page, Key: d.Key, Item: int32(d.Item)}, deadline)
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
 	}

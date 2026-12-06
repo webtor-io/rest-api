@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
@@ -601,6 +602,86 @@ func TestClipMediaPathProbesFirst(t *testing.T) {
 		assert.Len(t, lr.calls(), 1)
 		m.m.AssertNumberOfCalls(t, "Probe", 1)
 	})
+	// Ruling R22: a source that did not answer in time, or a Probe that
+	// failed, is the answer; Resolve after it would run past the budget.
+	for _, c := range []struct {
+		name   string
+		rep    *m2tp.ProbeReply
+		err    error
+		status int
+		json   string
+	}{
+		{"source timed out", refusalReply("timeout"), nil, 422, `{"error":"the site did not answer in time","code":"link_timeout"}`},
+		{"Probe fails", nil, status.Error(codes.Unavailable, ""), 503, `{"error":"magnet2torrent unavailable"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := probing(c.rep, c.err)
+			lr := resolves(refusedClip("broken"), nil)
+			h, _, _ := clipWeb(t, m, lr, webtor, webtor, platformsJSON())
+			rec := sendCtx(context.Background(), h, tok, file)
+			require.Equal(t, c.status, rec.Code, rec.Body.String())
+			assert.JSONEq(t, c.json, rec.Body.String())
+			assert.Empty(t, lr.calls())
+			m.m.AssertNumberOfCalls(t, "Probe", 1)
+		})
+	}
+}
+
+// Ruling R22: the calls of one insertion, Resolve and Probe one after the
+// other, end at its deadline, linkInsertBudget after it came in, whatever
+// ran or waited before them.
+func TestLinkInsertBudget(t *testing.T) {
+	prev := linkInsertBudget
+	linkInsertBudget = time.Second // under both calls' own timeouts: the deadline each gets is the budget's
+	t.Cleanup(func() { linkInsertBudget = prev })
+	webtor := []string{"webtor.io"}
+	file := mediaID(t, linkSrc, mediaReply().GetMedia())
+	for _, c := range []struct {
+		name, body string
+		resolve    *lrp.ResolveReply
+		pull       func(t *testing.T, ts *TorrentStoreClientMock) // nil: no link:<ID>
+		calls      int
+	}{
+		{name: "Probe after unsupported", body: clipPage, resolve: refusedClip("unsupported"), calls: 2},
+		{name: "Resolve after a file's Probe", body: "https://cdn.video.example.org/v/a.mp4", resolve: refusedClip("unsupported"), calls: 2},
+		{name: "link:<ID> of a clip", body: "link:" + idClipA, resolve: refusedClip("unavailable"), calls: 1,
+			pull: func(t *testing.T, ts *TorrentStoreClientMock) { pullsClip(t, ts, idClipA, clipA()) }},
+		{name: "link:<ID> of a file", body: "link:" + file, calls: 1,
+			pull: func(t *testing.T, ts *TorrentStoreClientMock) {
+				pullsDescriptor(t, ts, file, linkSrc, mediaReply().GetMedia())
+			}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var deadlines []time.Time // both maps run their call on the request's goroutine
+			keep := func(ctx context.Context) {
+				dl, _ := ctx.Deadline()
+				deadlines = append(deadlines, dl)
+				time.Sleep(20 * time.Millisecond) // the second call starts later: its deadline must not
+			}
+			m2t := m2tProbing{f: func(ctx context.Context, _ *m2tp.ProbeRequest) (*m2tp.ProbeReply, error) {
+				keep(ctx)
+				return refusalReply("none"), nil
+			}}
+			lr := &resolving{f: func(ctx context.Context, _ *lrp.ResolveRequest) (*lrp.ResolveReply, error) {
+				keep(ctx)
+				return c.resolve, nil
+			}}
+			h, _, ts := clipWeb(t, m2t, lr, webtor, webtor, platformsJSON())
+			if c.pull != nil {
+				c.pull(t, ts)
+			}
+			start := time.Now()
+			rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), c.body)
+			end := time.Now()
+			assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+			require.Len(t, deadlines, c.calls)
+			for _, dl := range deadlines {
+				assert.True(t, dl.Equal(deadlines[0]), "the second call got %v more", dl.Sub(deadlines[0]))
+				assert.False(t, dl.Before(start.Add(linkInsertBudget)), "%v before the budget", start.Add(linkInsertBudget).Sub(dl))
+				assert.False(t, dl.After(end.Add(linkInsertBudget)), "%v past the budget", dl.Sub(end.Add(linkInsertBudget)))
+			}
+		})
+	}
 }
 
 // A caller gone while Resolve ran is answered 408 and counted canceled, as on Probe.
