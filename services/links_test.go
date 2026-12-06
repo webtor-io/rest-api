@@ -221,9 +221,9 @@ func TestLinkOutcomes(t *testing.T) {
 			{Name: "C", Size: 9, Infohash: strings.Repeat("c", 40)},
 		}}}}, status: 422, outcome: "link_several",
 			body: `{"error":"this page has several torrents: pick one with ?pick=<infohash>","code":"link_several","candidates":[` +
-				`{"name":"A","size":7,"infohash":"` + strings.Repeat("a", 40) + `"},` +
-				`{"name":"B","size":0,"infohash":"` + strings.Repeat("b", 40) + `"},` +
-				`{"name":"C","size":9,"infohash":"` + strings.Repeat("c", 40) + `"}]}`},
+				`{"name":"A","size":7,"infohash":"` + strings.Repeat("a", 40) + `","pick":"` + strings.Repeat("a", 40) + `"},` +
+				`{"name":"B","size":0,"infohash":"` + strings.Repeat("b", 40) + `","pick":"` + strings.Repeat("b", 40) + `"},` +
+				`{"name":"C","size":9,"infohash":"` + strings.Repeat("c", 40) + `","pick":"` + strings.Repeat("c", 40) + `"}]}`},
 		{name: "media", rep: &m2tp.ProbeReply{Result: &m2tp.ProbeReply_Media{Media: &m2tp.ProbeMedia{Size: 1 << 30}}}, status: 422, outcome: "link_file",
 			body: `{"error":"this links to a file, not to a torrent","code":"link_file"}`, kind: "media"},
 		{name: "unknown class", rep: refusalReply("brand-new"), status: 422, outcome: "link_refused",
@@ -371,10 +371,10 @@ func TestLinkPick(t *testing.T) {
 	m.m.AssertCalled(t, "Probe", mock.Anything, mock.MatchedBy(func(in *m2tp.ProbeRequest) bool {
 		return in.GetPick() == ih2
 	}), mock.Anything)
-	for _, pick := range []string{"xyz", "abcde", ih2 + "0"} { // abcde passes sha1R, which allows 5 to 40
+	for _, pick := range []string{"xyz", "abcde", ih2 + "0", "7"} { // abcde passes sha1R, which allows 5 to 40; 7 is a clip off a rule host
 		rec := send(t, h, "POST", "/resource/?pick="+pick, tok, []byte("https://example.org/t/1"))
 		assert.Equal(t, http.StatusBadRequest, rec.Code, pick)
-		assert.JSONEq(t, `{"error":"pick must be an infohash"}`, rec.Body.String())
+		assert.JSONEq(t, `{"error":"pick must be an infohash or the number of a clip"}`, rec.Body.String())
 	}
 	m.m.AssertNumberOfCalls(t, "Probe", 1)
 }
