@@ -731,6 +731,11 @@ func TestClipNewVersionRefusals(t *testing.T) {
 		row{name: "changed under its version", rep: clipOut(clipA()), was: changed, status: 422, outcome: "fp_mismatch", resolved: true,
 			json: `{"error":"the server of this file gives no ranges, length or version, so it cannot be played from there","code":"link_norange"}`},
 		row{name: "off for this door", rep: clipOut(clipA()), list: platformsJSON("alt.example.org"), status: 422, json: platformJSON, outcome: "link_platform"},
+		// The narrowest kill switch: the stored plat names no enabled rule.
+		row{name: "rule disabled", rep: clipOut(clipA()), list: strings.Replace(platformsJSON(), `"enabled":true`, `"enabled":false`, 1),
+			status: 422, json: platformJSON, outcome: "link_platform"},
+		row{name: "rule removed", rep: clipOut(clipA()), list: strings.Replace(platformsJSON(), `"name":"example"`, `"name":"other"`, 1),
+			status: 422, json: platformJSON, outcome: "link_platform"},
 		row{name: "no resolver", rep: clipOut(clipA()), noResolver: true, status: 422, json: platformJSON, outcome: "link_platform"},
 	)
 	for _, c := range rows {
