@@ -734,6 +734,10 @@ const docTemplate = `{
         "services.LinkInfo": {
             "type": "object",
             "properties": {
+                "desc": {
+                    "description": "Desc is the post's description, a video of a post only.",
+                    "type": "string"
+                },
                 "fp": {
                     "description": "FP is the content fingerprint, 64 hex: SHA-256 of the size and the\nfirst and last 64 KiB of the file.",
                     "type": "string"

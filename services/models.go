@@ -49,6 +49,8 @@ type LinkInfo struct {
 	Secure bool `json:"secure"`
 	// Strong is true when a strong ETag pins the version, false when Last-Modified does.
 	Strong bool `json:"strong"`
+	// Desc is the post's description, a video of a post only.
+	Desc string `json:"desc,omitempty"`
 }
 
 type ErrorResponse struct {

@@ -52,6 +52,23 @@ func TestLinkResourceGet(t *testing.T) {
 	ts.AssertNotCalled(t, "Pull", mock.Anything, mock.Anything, mock.Anything)
 }
 
+// A clip's link carries its post's description; a link without one has no desc key.
+func TestLinkResourceDesc(t *testing.T) {
+	h, _, ts, _ := newPrivateWeb(t)
+	clip := clipFiles()
+	clip.Link.Desc = "a post\nline two"
+	ts.On("Files", mock.Anything, filesOf(idClipA), mock.Anything).Return(clip, nil)
+	ts.On("Files", mock.Anything, filesOf(linkTestID), mock.Anything).Return(linkFiles("b.mp4", 734003200), nil)
+
+	rec := send(t, h, "GET", "/resource/"+idClipA, "", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"desc":"a post\nline two"`)
+
+	rec = send(t, h, "GET", "/resource/"+linkTestID, "", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), `"desc"`)
+}
+
 // An ID posted as the body is read as GET reads it: the torrent path would
 // Touch and Pull, and the store refuses a torrent Pull of a link ID.
 func TestLinkResourcePostID(t *testing.T) {
