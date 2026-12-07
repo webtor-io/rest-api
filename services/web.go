@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +24,8 @@ import (
 	"github.com/webtor-io/rest-api/docs"
 	"github.com/webtor-io/rest-api/services/uploads"
 	"github.com/webtor-io/torrent-store/links"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // @title           Webtor API
@@ -548,6 +551,15 @@ func (s *Web) errorHandler(c *gin.Context) {
 		c.PureJSON(http.StatusInternalServerError, &ErrorResponse{Error: http.StatusText(http.StatusInternalServerError)})
 		return
 	}
+	if clientGone(c.Request.Context(), err.Err) {
+		// Nobody reads the answer. Before 2026-12-07 these fell through
+		// errorStatus to 500: up to 41 an hour on GET /resource/:resource_id,
+		// viewers closing a resource page while web-ui asked for it, counted
+		// as our failures.
+		log.WithError(err.Err).WithField("route", c.FullPath()).Info("client closed request")
+		c.AbortWithStatus(statusClientClosedRequest)
+		return
+	}
 	var ae *apiError
 	if errors.As(err.Err, &ae) {
 		// By type and ahead of the keyword match below, which a wrapping
@@ -566,6 +578,19 @@ func (s *Web) errorHandler(c *gin.Context) {
 	}
 	log.Error(err)
 	c.PureJSON(errorStatus(err.Err), &ErrorResponse{Error: err.Error()})
+}
+
+// statusClientClosedRequest is nginx's status for a request its client left
+// before the answer, as web-ui and the ingress record it.
+const statusClientClosedRequest = 499
+
+// clientGone says the request failed because its client left: the request's
+// context is done and the error is a cancellation, Go's or the gRPC status an
+// upstream call turned it into (torrent-store's Files, magnet2torrent). A
+// cancellation while the client is still there is ours and stays a 500, and
+// any other error of a client that left keeps its own status.
+func clientGone(client context.Context, err error) bool {
+	return client.Err() != nil && (errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
 }
 
 // errorStatus is the status errorHandler answers err with.
