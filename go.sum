@@ -423,10 +423,12 @@ github.com/webtor-io/common-services v0.0.0-20260323152956-4a4e97f013f7 h1:Kuvd4
 github.com/webtor-io/common-services v0.0.0-20260323152956-4a4e97f013f7/go.mod h1:jSGKiO/KVhavntTXhPXzjvt3sMMbCIYaCnxMhOklvEQ=
 github.com/webtor-io/lazymap v0.0.0-20261021184726-55fd9cba3e7a h1:LmYfSO3oVs630vYUK3TurHR/an1VjPXGPuc3LJG6VoI=
 github.com/webtor-io/lazymap v0.0.0-20261021184726-55fd9cba3e7a/go.mod h1:noIeMCqd9BmJsPsyDt/fYcyvFpdQ+7LnvQKtISl7kMk=
+github.com/webtor-io/link-resolver v0.0.0-20261206222421-6899e7b897e3 h1:bt60RHpTcvTt/ZAHjHS+6dvupyp6xO1fz7jefkAtwkU=
+github.com/webtor-io/link-resolver v0.0.0-20261206222421-6899e7b897e3/go.mod h1:RAtFJIBFFGQP/U3PtbK8kiT/0VWejZHFzsm1mAQw3cg=
 github.com/webtor-io/magnet2torrent v1.0.1-0.20261205074829-bfc07d4ef953 h1:MQhdBFHZ7PlE41gtJbFGi9QzXTjRs8jotRV647ltxAA=
 github.com/webtor-io/magnet2torrent v1.0.1-0.20261205074829-bfc07d4ef953/go.mod h1:G5CTwi3kRuIH5VaAGmG/TcSR4FJdwT7SaomPVk7Ok7c=
-github.com/webtor-io/torrent-store v1.2.0 h1:jgqHhFlItmDsupaKorHHcvpBa/TWtFuDlDvt6uf+t10=
-github.com/webtor-io/torrent-store v1.2.0/go.mod h1:t2ziJm137/boTgiwJhdED+6qBOba+BmPTsB6XQ19tVA=
+github.com/webtor-io/torrent-store v1.3.0 h1:HH6+RGe6N0ib2n8WUI8yXy7Iq8RCd1B/0yHeWgPhbec=
+github.com/webtor-io/torrent-store v1.3.0/go.mod h1:t2ziJm137/boTgiwJhdED+6qBOba+BmPTsB6XQ19tVA=
 github.com/willf/bitset v1.1.9/go.mod h1:RjeCKbqT1RxIR/KWY6phxZiaY1IyutSBfGjNPySAYV4=
 github.com/willf/bitset v1.1.10/go.mod h1:RjeCKbqT1RxIR/KWY6phxZiaY1IyutSBfGjNPySAYV4=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=

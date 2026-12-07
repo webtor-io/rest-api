@@ -36,7 +36,7 @@ type ResourceResponse struct {
 // LinkInfo is what a web link resource tells of its source, never the
 // address: torrent-store's FilesReply.link. The JSON is web-ui's contract.
 type LinkInfo struct {
-	// Kind is direct: a video or audio file served by its address as is.
+	// Kind is direct: a video or audio file served by its address as is; clip: a clip of a platform's post.
 	Kind string `json:"kind"`
 	// Host is the host name of the source.
 	Host string `json:"host"`
@@ -61,12 +61,16 @@ type ErrorResponse struct {
 	Candidates []LinkCandidate `json:"candidates,omitempty"`
 }
 
-// LinkCandidate is one torrent of a page with several: POST the same address
-// again with ?pick=<infohash> to open it. The JSON is web-ui's contract.
+// LinkCandidate is one torrent of a page with several, or one clip of a post
+// with several: POST the same address again with ?pick=<pick> to open it.
+// The JSON is web-ui's contract.
 type LinkCandidate struct {
-	Name     string `json:"name"`
-	Size     int64  `json:"size"` // 0 when unknown
-	InfoHash string `json:"infohash"`
+	Name     string `json:"name"`     // a clip's title
+	Size     int64  `json:"size"`     // 0 when unknown, and for a clip
+	InfoHash string `json:"infohash"` // "" for a clip
+	// Pick is what ?pick= takes: a torrent's infohash, a clip's position.
+	Pick     string `json:"pick"`
+	Duration int    `json:"duration,omitempty"` // a clip's seconds, 0 when unknown
 }
 
 type ListType string

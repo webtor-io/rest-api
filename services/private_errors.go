@@ -45,14 +45,20 @@ const (
 	textPrivateUpload  = "private upload: only the signed-in user who uploaded it can open it"
 )
 
-// errorInfoReason returns the Reason of the first errdetails.ErrorInfo in a gRPC status (any Domain).
-func errorInfoReason(err error) (reason string, ok bool) {
+// errorInfoOf returns the first errdetails.ErrorInfo in a gRPC status (any Domain).
+func errorInfoOf(err error) (*errdetails.ErrorInfo, bool) {
 	for _, d := range status.Convert(err).Details() {
 		if info, isInfo := d.(*errdetails.ErrorInfo); isInfo {
-			return info.GetReason(), true
+			return info, true
 		}
 	}
-	return "", false
+	return nil, false
+}
+
+// errorInfoReason returns the Reason of the first errdetails.ErrorInfo in a gRPC status (any Domain).
+func errorInfoReason(err error) (reason string, ok bool) {
+	info, ok := errorInfoOf(err)
+	return info.GetReason(), ok
 }
 
 // fromStore turns a torrent-store or magnet2torrent error into what the HTTP layer answers.

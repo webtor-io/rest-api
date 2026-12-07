@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	"github.com/webtor-io/lazymap"
+	"github.com/webtor-io/link-resolver/platforms"
+	lrp "github.com/webtor-io/link-resolver/proto"
 	m2tp "github.com/webtor-io/magnet2torrent/proto"
 	"github.com/webtor-io/torrent-store/links"
 	"google.golang.org/grpc/codes"
@@ -32,6 +35,7 @@ const (
 	linkDoorsFlag      = "link-doors"
 	linkMediaDoorsFlag = "link-media-doors"
 	linkOwnHostsFlag   = "link-own-hosts"
+	linkPlatformsFlag  = "link-platforms-file"
 
 	// maxLinkLen bounds a body read as a web address; a longer one is parsed
 	// as a .torrent, as every body was before links.
@@ -41,6 +45,13 @@ const (
 	linkProbeTimeout = 50 * time.Second
 	// linkBusyRetryAfter is the Retry-After of link_busy, in seconds.
 	linkBusyRetryAfter = 30
+	// linkResolveTimeout bounds Resolve: link-resolver's own deadlines come
+	// back in its answer, ahead of ours.
+	linkResolveTimeout = 45 * time.Second
+	// clipBreakerRetryAfter is link-resolver's breaker window, in seconds: the
+	// Retry-After of a platform that limits us (rate_limited), and the most a
+	// resolver's retry_after is taken for.
+	clipBreakerRetryAfter = 900
 
 	// 6 insertions a minute, a burst of 10. The prefix is not web-ui's rl:link:
 	// both limiters live in one Dragonfly and must not spend each other's budget.
@@ -50,9 +61,10 @@ const (
 
 	linkKindTorrent = "torrent"
 	linkKindMedia   = "media" // a media file, and the refusals that are about one
+	linkKindClip    = "clip"  // a clip of a platform's post, and the refusals that are about one
 	linkDoorOther   = "other" // the door label of a domain claim no door matched
 
-	// Outcomes of a media file: the store's answer to PushLink, or what the
+	// Outcomes of a media file or clip: the store's answer to PushLink, or what the
 	// descriptor stored under the same ID says (AlreadyExists).
 	outcomeCreated          = "created"
 	outcomeExisting         = "existing"
@@ -77,6 +89,10 @@ const (
 
 	// reasonProbeBusy is magnet2torrent's ErrorInfo reason when all its Probe slots are taken.
 	reasonProbeBusy = "probe_busy"
+	// link-resolver's ErrorInfo reasons of RESOURCE_EXHAUSTED: its slots are
+	// taken, or the platform's breaker is open.
+	reasonResolverBusy    = "resolver_busy"
+	reasonPlatformBreaker = "platform_breaker"
 
 	codeLinkNone      = "link_none"
 	codeLinkListing   = "link_listing"
@@ -98,6 +114,10 @@ const (
 	codeLinkBlocked   = "link_blocked"
 	codeLinkGone      = "link_gone"
 	codeLinkOwn       = "link_own"
+	// link-resolver's refusals of a clip; not magnet2torrent classes.
+	codeLinkClipUnavailable = "link_clip_unavailable"
+	codeLinkClipNoFormat    = "link_clip_noformat"
+	codeLinkClipBroken      = "link_clip_broken"
 )
 
 // linkTexts are the ErrorResponse.Error of the link codes: English, never the address.
@@ -122,6 +142,10 @@ var linkTexts = map[string]string{
 	codeLinkBlocked:   "this link is blocked",
 	codeLinkGone:      "the site no longer serves this file",
 	codeLinkOwn:       "this file is served by this service itself: open the torrent it came from",
+
+	codeLinkClipUnavailable: "this clip is not available without signing in to the site, or it was removed",
+	codeLinkClipNoFormat:    "this clip has no single file that can be played from the site",
+	codeLinkClipBroken:      "clips of this site cannot be opened right now: try again later",
 }
 
 // linkRefusals are the codes of magnet2torrent's refusal classes: class c is
@@ -135,11 +159,21 @@ var linkRefusals = map[string]bool{
 var (
 	// Not url.Parse's error: it quotes the address.
 	errLinkParse    = &apiError{Status: http.StatusBadRequest, Msg: "failed to parse link"}
-	errLinkPick     = &apiError{Status: http.StatusBadRequest, Msg: "pick must be an infohash"}
+	errLinkPick     = &apiError{Status: http.StatusBadRequest, Msg: "pick must be an infohash or the number of a clip"}
 	errLinkCanceled = &apiError{Status: http.StatusRequestTimeout, Msg: "request canceled"}
 	// Not magnet2torrent's message: nothing says it leaves the address out.
 	errLinkUpstream = &apiError{Status: http.StatusServiceUnavailable, Msg: "magnet2torrent unavailable"}
+	errLinkResolver = &apiError{Status: http.StatusServiceUnavailable, Msg: "link-resolver unavailable"}
+
+	// clipPickRe is a clip's position in a set: 0 to links.MaxClipItems-1.
+	clipPickRe = regexp.MustCompile("^(0|1?[0-9])$")
 )
+
+// linkInsertBudget bounds what one insertion waits on Resolve and Probe
+// together, the maps' queues included: one after the other they end within
+// web-ui's 60 s wait (rulings R3, R22), with time left to store what they
+// found. A var for tests.
+var linkInsertBudget = 55 * time.Second
 
 func linkError(status int, code string) *apiError {
 	return &apiError{Status: status, Code: code, Msg: linkTexts[code]}
@@ -158,7 +192,9 @@ type Links struct {
 	// probes shares one Probe between the requests for an address and pick,
 	// and keeps its answer for a minute. Only the answer: what is stored
 	// from it is stored per request, for that caller.
-	probes     *lazymap.LazyMap[*m2tp.ProbeReply]
+	probes *lazymap.LazyMap[*m2tp.ProbeReply]
+	// resolves is probes for link-resolver's Resolve, keyed by clipResolveKey.
+	resolves   *lazymap.LazyMap[*lrp.ResolveReply]
 	noProbe    sync.Once // the warning about a magnet2torrent without Probe
 	noPushLink sync.Once // the warning about a torrent-store without PushLink
 	// limit is the bucket of insertions by address: this process's until
@@ -167,6 +203,10 @@ type Links struct {
 	// rdb and repeatKey (EXPORT_API_SECRET) make the repeat label; see repeatOf.
 	rdb       redis.UniversalClient
 	repeatKey []byte
+	// lr and plats are link-resolver and the clip platform list, both nil
+	// with clips off.
+	lr    LinkResolverGetter
+	plats *platforms.File
 }
 
 func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
@@ -182,6 +222,10 @@ func RegisterLinkFlags(f []cli.Flag) []cli.Flag {
 		Name:   linkOwnHostsFlag,
 		Usage:  "our own hosts, comma-separated, as link-seeder's: a media file at their sites is refused link_own",
 		EnvVar: "LINK_OWN_HOSTS",
+	}, cli.StringFlag{
+		Name:   linkPlatformsFlag,
+		Usage:  "the clip platform list, re-read every 30s; empty turns clips off",
+		EnvVar: "LINK_PLATFORMS_FILE",
 	})
 }
 
@@ -197,8 +241,10 @@ func splitDoors(s string) []string {
 }
 
 // NewLinks is nil, links off, without magnet2torrent or without doors; it
-// says which at start, and with links on whether media files are.
-func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
+// says which at start, and with links on whether media files and clips are.
+// Clips need lr (nil without LINK_RESOLVER_SERVICE_HOST), the platform list
+// and a media door.
+func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter, lr *LinkResolver) *Links {
 	if c.String(magnet2torrentHostFlag) == "" {
 		log.Info("links: off, MAGNET2TORRENT_SERVICE_HOST is not set")
 		return nil
@@ -239,6 +285,19 @@ func NewLinks(c *cli.Context, m2t Magnet2TorrentGetter) *Links {
 	} else {
 		log.Info("link own hosts: none, LINK_OWN_HOSTS is empty: a file served by this service itself is stored, and link-seeder refuses to read it")
 	}
+	switch path := c.String(linkPlatformsFlag); {
+	case lr == nil:
+		log.Info("clips: off, LINK_RESOLVER_SERVICE_HOST is not set")
+	case path == "":
+		log.Info("clips: off, LINK_PLATFORMS_FILE is not set")
+	case len(media) == 0: // clips open at media doors only
+		log.Info("clips: off, link media is off")
+	default:
+		// Set only here: a nil *LinkResolver in l.lr would not be a nil interface.
+		l.lr, l.plats = lr, platforms.NewFile(path, nil)
+		log.Infof("clips: on, link-resolver %s:%d, platforms %s re-read every %s", lr.host, lr.port, path, platforms.Reload)
+		l.plats.Enabled() // read the list now, so its line comes at start
+	}
 	return l
 }
 
@@ -254,16 +313,22 @@ func newLinks(m2t Magnet2TorrentGetter, doors []string) *Links {
 			Expire:      60 * time.Second,
 			Capacity:    64,
 		}),
+		// Concurrency 4 a replica: the slots of the resolver pod it is pinned to.
+		resolves: lazymap.New[*lrp.ResolveReply](&lazymap.Config{
+			Concurrency: 4,
+			Expire:      60 * time.Second,
+			Capacity:    64,
+		}),
 		limit: NewRateLimiterWith(linkRatePerSecond, linkRateBurst),
 	}
 	for _, d := range doors {
 		l.doors[d] = true
 	}
 	// Every series at 0 from the start: increase() reads a series' first
-	// sample as its baseline. Both kinds take every outcome: a torrent is
+	// sample as its baseline. Every kind takes every outcome: a torrent is
 	// never created, and its series stay at 0.
 	for _, door := range append([]string{linkDoorOther}, doors...) {
-		for _, kind := range []string{linkKindTorrent, linkKindMedia} {
+		for _, kind := range []string{linkKindTorrent, linkKindMedia, linkKindClip} {
 			for _, outcome := range []string{outcomeOK, outcomeRefused, outcomeCanceled, outcomeError, outcomeFPMismatch} {
 				linkInsertTotal.WithLabelValues(kind, outcome, door, "")
 			}
@@ -361,8 +426,9 @@ func linkProbeKey(norm, pick string, media bool) string {
 	return key
 }
 
-// probe is magnet2torrent's answer to in, shared by the requests for key.
-func (l *Links) probe(key string, in *m2tp.ProbeRequest) (*m2tp.ProbeReply, error) {
+// probe is magnet2torrent's answer to in, shared by the requests for key; it
+// ends at the deadline of the insertion that starts it at the latest.
+func (l *Links) probe(key string, in *m2tp.ProbeRequest, deadline time.Time) (*m2tp.ProbeReply, error) {
 	return l.probes.Get(key, func() (*m2tp.ProbeReply, error) {
 		cl, err := l.m2t.Get()
 		if err != nil {
@@ -372,6 +438,8 @@ func (l *Links) probe(key string, in *m2tp.ProbeRequest) (*m2tp.ProbeReply, erro
 		// when the request that started it goes away.
 		ctx, cancel := context.WithTimeout(context.Background(), linkProbeTimeout)
 		defer cancel()
+		ctx, cancelBudget := context.WithDeadline(ctx, deadline)
+		defer cancelBudget()
 		return cl.Probe(ctx, in)
 	})
 }
@@ -452,11 +520,15 @@ func (l *Links) admit(cl callerClaims, fileOnly bool) (media bool, err error) {
 	return media, nil
 }
 
-// openLink opens body, a web address or link:<ID>. Probe gets the address
-// normalized: one file pasted in two spellings is one probe and one ID.
+// openLink opens body, a web address or link:<ID>. Probe and Resolve get the
+// address normalized: one file pasted in two spellings is one probe and one ID.
+// A post of a platform the caller's door opens clips of goes to Resolve
+// before Probe; an infohash pick there is a torrent of the post, picked from
+// Probe's link_several after Resolve found no clip, and goes to Probe alone.
 func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+	deadline := time.Now().Add(linkInsertBudget)
 	if len(body) >= len(linkIDPrefix) && strings.EqualFold(body[:len(linkIDPrefix)], linkIDPrefix) {
-		return s.openNewVersion(g, body[len(linkIDPrefix):], cl, note)
+		return s.openNewVersion(g, body[len(linkIDPrefix):], cl, note, deadline)
 	}
 	norm, err := links.Normalize(body)
 	if errors.Is(err, links.ErrSigned) {
@@ -465,21 +537,56 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 		return nil, errLinkParse
 	}
 	pick := strings.ToLower(g.Query("pick"))
-	if pick != "" && (len(pick) != 40 || !sha1R.MatchString(pick)) {
+	pickHash := len(pick) == 40 && sha1R.MatchString(pick)
+	pickClip := clipPickRe.MatchString(pick)
+	if pick != "" && !pickHash && !pickClip {
+		return nil, errLinkPick
+	}
+	clip := s.links.clipsAt(norm, cl)
+	if pickClip && !clip {
 		return nil, errLinkPick
 	}
 	media, err := s.links.admit(cl, false)
 	if err != nil {
 		return nil, err
 	}
-	rep, err := s.links.probe(linkProbeKey(norm, pick, media), &m2tp.ProbeRequest{Url: norm, Pick: pick, Media: media})
+	if clip && !pickHash {
+		// Ruling R9: a file's address on a platform host is opened as the file
+		// it was before clips. Resolve only when Probe answers no media file;
+		// the probe map keeps that answer for the Probe after unsupported.
+		if pick == "" && mediaPath(norm) {
+			rep, err := s.probeLink(g, norm, pick, media, deadline)
+			if err != nil {
+				return nil, err
+			}
+			// A source that did not answer in time is answered so, not passed
+			// on to Resolve past the budget (ruling R22). m2t has no network
+			// class: a failed connection is its timeout too.
+			if rep.GetMedia() != nil || rep.GetRefusal().GetClass() == "timeout" {
+				return s.answerProbe(g, norm, media, rep, cl, note)
+			}
+		}
+		if rr, handled, err := s.openClip(g, norm, pick, cl, note, deadline); handled {
+			return rr, err
+		}
+	}
+	rep, err := s.probeLink(g, norm, pick, media, deadline)
+	if err != nil {
+		return nil, err
+	}
+	return s.answerProbe(g, norm, media, rep, cl, note)
+}
+
+// probeLink is Probe's answer for norm and pick, or what its failure answers.
+func (s *Web) probeLink(g *gin.Context, norm, pick string, media bool, deadline time.Time) (*m2tp.ProbeReply, error) {
+	rep, err := s.links.probe(linkProbeKey(norm, pick, media), &m2tp.ProbeRequest{Url: norm, Pick: pick, Media: media}, deadline)
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
 	}
 	if err != nil {
 		return nil, s.links.probeError(err)
 	}
-	return s.answerProbe(g, norm, media, rep, cl, note)
+	return rep, nil
 }
 
 // openNewVersion answers link:<ID>, "open the new version": the source of
@@ -488,7 +595,7 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 // No record, or a source that answers none (404, 410 or a page without a
 // magnet), is link_gone: the file is no longer there. The address goes to
 // Probe and into the new version's descriptor only.
-func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
+func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *linkNote, deadline time.Time) (*ResourceResponse, error) {
 	note.kind = linkKindMedia
 	id = strings.ToLower(strings.TrimSpace(id))
 	if !links.Is(id) {
@@ -503,12 +610,15 @@ func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *l
 	} else if err != nil {
 		return nil, s.links.storeError(err)
 	}
+	if d.K == links.KindClip {
+		return s.openClipVersion(g, id, d, cl, note, deadline)
+	}
 	if d.K != links.KindDirect {
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkFile)
 	}
 	// Keyed by the ID, not the address: within the minute the map keeps an
 	// insertion's answer, that answer is the version this request moves past.
-	rep, err := s.links.probe("r/"+id, &m2tp.ProbeRequest{Url: d.Src, Media: true})
+	rep, err := s.links.probe("r/"+id, &m2tp.ProbeRequest{Url: d.Src, Media: true}, deadline)
 	if g.Request.Context().Err() != nil {
 		return nil, errLinkCanceled
 	}
@@ -519,13 +629,18 @@ func (s *Web) openNewVersion(g *gin.Context, id string, cl callerClaims, note *l
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkGone)
 	}
 	rr, err := s.answerProbe(g, d.Src, true, rep, cl, note)
-	// Other bytes under the stored size and validator: the validator does not
-	// pin the content, and link_changed would send the caller here again.
+	return rr, versionError(err)
+}
+
+// versionError is err on link:<ID>, where link_changed is link_norange: other
+// bytes under the stored size and validator, which do not pin the content,
+// and link_changed would send the caller here again.
+func versionError(err error) error {
 	var ae *apiError
 	if errors.As(err, &ae) && ae.Code == codeLinkChanged {
-		return nil, linkError(http.StatusUnprocessableEntity, codeLinkNoRange)
+		return linkError(http.StatusUnprocessableEntity, codeLinkNoRange)
 	}
-	return rr, err
+	return err
 }
 
 // answerProbe is what Probe's answer for norm opens: a torrent is stored as a
@@ -540,7 +655,7 @@ func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.Pro
 	case *m2tp.ProbeReply_Candidates:
 		e := linkError(http.StatusUnprocessableEntity, codeLinkSeveral)
 		for _, c := range res.Candidates.GetItems() {
-			e.Candidates = append(e.Candidates, LinkCandidate{Name: c.GetName(), Size: c.GetSize(), InfoHash: c.GetInfohash()})
+			e.Candidates = append(e.Candidates, LinkCandidate{Name: c.GetName(), Size: c.GetSize(), InfoHash: c.GetInfohash(), Pick: c.GetInfohash()})
 		}
 		return nil, e
 	case *m2tp.ProbeReply_Media:

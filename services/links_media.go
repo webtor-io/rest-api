@@ -14,16 +14,26 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// cacheControl is a descriptor's cc of what the source said: nil without
+// no-store and max-age. The descriptor cannot tell max-age=0 from no max-age
+// (omitempty): max-age=0 is written as nostore.
+func cacheControl(nostore bool, maxage *int64) *links.CacheControl {
+	if !nostore && maxage == nil {
+		return nil
+	}
+	var age int64
+	if maxage != nil {
+		age = *maxage
+	}
+	return &links.CacheControl{NoStore: nostore || age == 0, MaxAge: age}
+}
+
 // linkDescriptor is the descriptor of the media file m2t probed at norm, its
 // ID, and links.Verify's verdict on the two.
 func linkDescriptor(norm string, m *m2tp.ProbeMedia) (*links.Descriptor, string, error) {
 	d := &links.Descriptor{V: 1, K: links.KindDirect, SK: links.SourceKey(norm), Src: norm, Size: m.GetSize(),
-		Type: m.GetType(), Name: m.GetName(), ETag: m.GetEtag(), MTime: m.GetMtime(), FP: m.GetFp()}
-	if m.GetNostore() || m.Maxage != nil {
-		// The descriptor cannot tell max-age=0 from no max-age (omitempty):
-		// max-age=0 is written as nostore.
-		d.CC = &links.CacheControl{NoStore: m.GetNostore() || m.GetMaxage() == 0, MaxAge: m.GetMaxage()}
-	}
+		Type: m.GetType(), Name: m.GetName(), ETag: m.GetEtag(), MTime: m.GetMtime(), FP: m.GetFp(),
+		CC: cacheControl(m.GetNostore(), m.Maxage)}
 	id := d.ID()
 	return d, id, links.Verify(id, d)
 }
@@ -59,14 +69,21 @@ func (s *ResourceMap) pullLink(ctx context.Context, id string) (*links.Descripto
 }
 
 // storeLink stores the media file m2t probed at norm for the caller and
-// answers its resource. The first descriptor stored under an ID is the last:
-// a later one with other bytes is answered by what the stored one says.
+// answers its resource.
 func (s *Web) storeLink(g *gin.Context, norm string, m *m2tp.ProbeMedia, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
 	d, id, err := linkDescriptor(norm, m)
 	if err != nil { // m2t's media table and links' differ
 		log.WithError(err).WithField("type", m.GetType()).Warn("links: the probe's media does not pass links.Verify")
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkType)
 	}
+	return s.storeDescriptor(g, d, id, cl, note)
+}
+
+// storeDescriptor stores d, which links.Verify passed under id, for the
+// caller and answers its resource. The first descriptor stored under an ID is
+// the last: a later one with other bytes is answered by what the stored one
+// says.
+func (s *Web) storeDescriptor(g *gin.Context, d *links.Descriptor, id string, cl callerClaims, note *linkNote) (*ResourceResponse, error) {
 	note.sk = d.SK
 	b, err := links.Encode(d)
 	if err != nil {

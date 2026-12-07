@@ -114,7 +114,8 @@ func TestLinksOffKeepsOldRefusal(t *testing.T) {
 // set; it returns the Links and what was logged.
 func linksFromEnv(t *testing.T, env map[string]string, m2t Magnet2TorrentGetter) (*Links, []*log.Entry) {
 	t.Helper()
-	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS", "LINK_OWN_HOSTS"} {
+	for _, k := range []string{"MAGNET2TORRENT_SERVICE_HOST", "MAGNET2TORRENT_HOST", "LINK_DOORS", "LINK_MEDIA_DOORS", "LINK_OWN_HOSTS",
+		"LINK_RESOLVER_SERVICE_HOST", "LINK_RESOLVER_SERVICE_PORT", "LINK_RESOLVER_PORT", "LINK_PLATFORMS_FILE"} {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
 	}
@@ -125,9 +126,9 @@ func linksFromEnv(t *testing.T, env map[string]string, m2t Magnet2TorrentGetter)
 	hook := test.NewGlobal()
 	var l *Links
 	app := cli.NewApp()
-	app.Flags = RegisterLinkFlags(RegisterMagnet2TorrentFlags(nil))
+	app.Flags = RegisterLinkFlags(RegisterLinkResolverFlags(RegisterMagnet2TorrentFlags(nil)))
 	app.Action = func(ctx *cli.Context) error {
-		l = NewLinks(ctx, m2t)
+		l = NewLinks(ctx, m2t, NewLinkResolver(ctx))
 		return nil
 	}
 	require.NoError(t, app.Run([]string{"rest-api"}))
@@ -220,9 +221,9 @@ func TestLinkOutcomes(t *testing.T) {
 			{Name: "C", Size: 9, Infohash: strings.Repeat("c", 40)},
 		}}}}, status: 422, outcome: "link_several",
 			body: `{"error":"this page has several torrents: pick one with ?pick=<infohash>","code":"link_several","candidates":[` +
-				`{"name":"A","size":7,"infohash":"` + strings.Repeat("a", 40) + `"},` +
-				`{"name":"B","size":0,"infohash":"` + strings.Repeat("b", 40) + `"},` +
-				`{"name":"C","size":9,"infohash":"` + strings.Repeat("c", 40) + `"}]}`},
+				`{"name":"A","size":7,"infohash":"` + strings.Repeat("a", 40) + `","pick":"` + strings.Repeat("a", 40) + `"},` +
+				`{"name":"B","size":0,"infohash":"` + strings.Repeat("b", 40) + `","pick":"` + strings.Repeat("b", 40) + `"},` +
+				`{"name":"C","size":9,"infohash":"` + strings.Repeat("c", 40) + `","pick":"` + strings.Repeat("c", 40) + `"}]}`},
 		{name: "media", rep: &m2tp.ProbeReply{Result: &m2tp.ProbeReply_Media{Media: &m2tp.ProbeMedia{Size: 1 << 30}}}, status: 422, outcome: "link_file",
 			body: `{"error":"this links to a file, not to a torrent","code":"link_file"}`, kind: "media"},
 		{name: "unknown class", rep: refusalReply("brand-new"), status: 422, outcome: "link_refused",
@@ -370,10 +371,10 @@ func TestLinkPick(t *testing.T) {
 	m.m.AssertCalled(t, "Probe", mock.Anything, mock.MatchedBy(func(in *m2tp.ProbeRequest) bool {
 		return in.GetPick() == ih2
 	}), mock.Anything)
-	for _, pick := range []string{"xyz", "abcde", ih2 + "0"} { // abcde passes sha1R, which allows 5 to 40
+	for _, pick := range []string{"xyz", "abcde", ih2 + "0", "7"} { // abcde passes sha1R, which allows 5 to 40; 7 is a clip off a rule host
 		rec := send(t, h, "POST", "/resource/?pick="+pick, tok, []byte("https://example.org/t/1"))
 		assert.Equal(t, http.StatusBadRequest, rec.Code, pick)
-		assert.JSONEq(t, `{"error":"pick must be an infohash"}`, rec.Body.String())
+		assert.JSONEq(t, `{"error":"pick must be an infohash or the number of a clip"}`, rec.Body.String())
 	}
 	m.m.AssertNumberOfCalls(t, "Probe", 1)
 }
@@ -505,9 +506,9 @@ func TestLinkWithoutProbeIsDoor(t *testing.T) {
 	assert.EqualValues(t, 2, counter(t, errs)-before)
 }
 
-// linkSeries lists the torrent series of restapi_link_insert_total of door:
-// the outcome, and "/" and the repeat when it has one.
-func linkSeries(t *testing.T, door string) []string {
+// linkSeriesOf lists the series of restapi_link_insert_total of kind and
+// door: the outcome, and "/" and the repeat when it has one.
+func linkSeriesOf(t *testing.T, kind, door string) []string {
 	t.Helper()
 	mfs, err := prometheus.DefaultGatherer.Gather()
 	require.NoError(t, err)
@@ -521,7 +522,7 @@ func linkSeries(t *testing.T, door string) []string {
 			for _, p := range m.GetLabel() {
 				l[p.GetName()] = p.GetValue()
 			}
-			if l["door"] == door && l["kind"] == "torrent" {
+			if l["door"] == door && l["kind"] == kind {
 				assert.Zero(t, m.GetCounter().GetValue())
 				s := l["outcome"]
 				if l["repeat"] != "" {
@@ -537,16 +538,22 @@ func linkSeries(t *testing.T, door string) []string {
 func TestLinkInsertMetric(t *testing.T) {
 	// A door no other test (and no earlier -count run) uses: its series exist from newLinks on, at 0.
 	door := strconv.FormatInt(time.Now().UnixNano(), 36) + ".example.org"
-	assert.Empty(t, linkSeries(t, door))
+	kinds := []string{"torrent", "media", "clip"}
+	for _, kind := range kinds {
+		assert.Empty(t, linkSeriesOf(t, kind, door))
+	}
 	m := probing(refusalReply("none"), nil)
 	h, _, _ := linkWeb(t, m, "webtor.io", door)
-	assert.ElementsMatch(t, []string{"ok", "refused", "canceled", "error", "fp_mismatch",
-		"created/first", "created/self", "created/other", "created/unknown",
-		"existing/first", "existing/self", "existing/other", "existing/unknown",
-		"existing_mismatch/first", "existing_mismatch/self", "existing_mismatch/other", "existing_mismatch/unknown",
-		"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
-		"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
-		"link_norange", "link_type", "link_changed", "link_blocked", "link_gone", "link_own"}, linkSeries(t, door))
+	for _, kind := range kinds {
+		assert.ElementsMatch(t, []string{"ok", "refused", "canceled", "error", "fp_mismatch",
+			"created/first", "created/self", "created/other", "created/unknown",
+			"existing/first", "existing/self", "existing/other", "existing/unknown",
+			"existing_mismatch/first", "existing_mismatch/self", "existing_mismatch/other", "existing_mismatch/unknown",
+			"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
+			"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
+			"link_norange", "link_type", "link_changed", "link_blocked", "link_gone", "link_own",
+			"link_clip_unavailable", "link_clip_noformat", "link_clip_broken"}, linkSeriesOf(t, kind, door), kind)
+	}
 
 	none, closed := linkInserts("link_none", "webtor.io"), linkInserts("link_door", "other")
 	noneBefore, closedBefore := counter(t, none), counter(t, closed)
