@@ -73,7 +73,8 @@ func TestResign(t *testing.T) {
 		// jwt reads exp 0 as unset, and min(0, now+24h) would be a link that never expires.
 		{"exp zero", 0, now.Add(24 * time.Hour).Unix()},
 	} {
-		in := jwt.MapClaims{"uid": uidA, "hash": "stale", "role": "free", "sessionID": "s", "domain": "webtor.io", "rate": "10M", "rules": rules}
+		in := jwt.MapClaims{"uid": uidA, "hash": "stale", "role": "free", "sessionID": "s", "domain": "webtor.io", "rate": "10M", "rules": rules,
+			"up": "add", "lim": 1, "internal": true}
 		if tc.exp != nil {
 			in["exp"] = tc.exp
 		}
@@ -89,6 +90,10 @@ func TestResign(t *testing.T) {
 		assert.EqualValues(t, tc.wantExp, got["exp"], tc.name)
 		for _, k := range []string{"role", "sessionID", "domain", "rate", "rules"} {
 			assert.EqualValues(t, in[k], got[k], tc.name+" "+k)
+		}
+		// The link goes to the end user and must never write.
+		for _, k := range []string{"up", "lim", "internal"} {
+			assert.NotContains(t, got, k, tc.name)
 		}
 	}
 }
