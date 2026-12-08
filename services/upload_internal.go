@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -58,9 +59,20 @@ type uploadWriteClaims struct {
 	Lim                  int64  `json:"lim"`
 }
 
-// errUploadTokenBody answers every decoder error: a bare one would be a 500
-// carrying the key and the value in its text.
-var errUploadTokenBody = &apiError{Status: http.StatusBadRequest, Msg: "upload token: body"}
+var (
+	// errUploadTokenBody answers every decoder error: a bare one would be a
+	// 500 carrying the key and the value in its text.
+	errUploadTokenBody = &apiError{Status: http.StatusBadRequest, Msg: "upload token: body"}
+	errUploadBadID     = &apiError{Status: http.StatusBadRequest, Msg: "upload: bad id"}
+	errUploadsNoTarget = &apiError{Status: http.StatusServiceUnavailable, Msg: "uploads are off: no proxy target"}
+)
+
+// seederStatus is a 502 by type for THP's or the seeder's answer other than
+// 204 and 410: through errorStatus a 404 would be rest-api's own, which
+// web-ui reads as "no such route".
+func seederStatus(code int) *apiError {
+	return &apiError{Status: http.StatusBadGateway, Msg: fmt.Sprintf("seeder status %d", code)}
+}
 
 // uploadCaller lets web-ui's X-Token through: internal, and none of the keys
 // hash, up, lim, whatever their value. Every upload service token (the
@@ -148,4 +160,34 @@ func (s *Web) postUploadToken(g *gin.Context) {
 		return
 	}
 	g.PureJSON(http.StatusOK, &uploadTokenResponse{ID: id, Token: tok})
+}
+
+func (s *Web) putUpload(g *gin.Context)    { s.uploadCall(g, http.MethodPut) }
+func (s *Web) deleteUpload(g *gin.Context) { s.uploadCall(g, http.MethodDelete) }
+
+// uploadCall seals (PUT) or deletes (DELETE) the upload :id on its seeder
+// through THP. 204 and 410 pass through; any other answer is a 502.
+func (s *Web) uploadCall(g *gin.Context, method string) {
+	if err := s.uploadCaller(g); err != nil {
+		g.Error(err)
+		return
+	}
+	id := g.Param("id")
+	if !uploads.Owned(id) {
+		g.Error(errUploadBadID)
+		return
+	}
+	if s.rm.uploads == nil {
+		g.Error(errUploadsNoTarget)
+		return
+	}
+	code, err := s.rm.uploads.Call(g.Request.Context(), method, id)
+	switch {
+	case err != nil:
+		g.Error(err)
+	case code == http.StatusNoContent || code == http.StatusGone:
+		g.Status(code)
+	default:
+		g.Error(seederStatus(code))
+	}
 }

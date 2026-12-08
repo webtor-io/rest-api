@@ -82,7 +82,8 @@ func thpAnswer(status int, body string) http.HandlerFunc {
 }
 
 func (f *fakeTHP) manifest(prefix string) *UploadManifest {
-	return &UploadManifest{target: f.URL + prefix, apiKey: uploadAPIKey, secret: tokenTestSecret, cl: f.Client(), timeout: time.Second}
+	return &UploadManifest{target: f.URL + prefix, apiKey: uploadAPIKey, secret: tokenTestSecret, cl: f.Client(),
+		timeout: time.Second, callTimeout: time.Second}
 }
 
 // uploadWeb is newPrivateWeb with the manifest of a fake THP answering status and body.
@@ -375,6 +376,7 @@ func TestNewUploadManifestFromFlags(t *testing.T) {
 			assert.Equal(t, "s", m.secret)
 			assert.Same(t, cl, m.cl)
 			assert.Equal(t, uploadManifestTimeout, m.timeout)
+			assert.Equal(t, uploadCallTimeout, m.callTimeout)
 		})
 	}
 }

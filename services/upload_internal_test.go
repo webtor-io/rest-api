@@ -1,15 +1,19 @@
 package services
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,6 +68,64 @@ var uploadRoutes = []struct {
 	ok           int
 }{
 	{"POST", "/internal/uploads/token", 200},
+	{"PUT", "/internal/uploads/" + uploadKind0, 204},
+	{"DELETE", "/internal/uploads/" + uploadKind0, 204},
+}
+
+// uploadCallMethods are the methods of /internal/uploads/:id and their
+// method label in the upstream metrics.
+var uploadCallMethods = []struct{ method, metric string }{
+	{"PUT", uploadSealMethod},
+	{"DELETE", uploadDeleteMethod},
+}
+
+// seederAnswer stands in for torrent-http-proxy and the seeder behind it on
+// the service calls of uploadKind0 under prefix (moved from web-ui's
+// services/uploads/delete_test.go): status, but first 403 to a token that is
+// not {hash: uploadKind0, internal: true, up: "add", lim > 0, exp}.
+func seederAnswer(t *testing.T, prefix string, status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if want := prefix + uploadKind0 + "/"; r.URL.Path != want {
+			t.Errorf("path %q, want %q", r.URL.Path, want)
+		}
+		q := r.URL.Query()
+		if q.Get("api-key") != uploadAPIKey {
+			t.Errorf("api-key %q, want %q", q.Get("api-key"), uploadAPIKey)
+		}
+		if r.Method == http.MethodPut && (r.ContentLength != 0 || q.Has("offset") || q.Has("size")) {
+			t.Errorf("seal: length %d, query %v; want no body, no offset or size", r.ContentLength, q)
+		}
+		c, err := parseToken(q.Get("token"), tokenTestSecret)
+		if err != nil {
+			t.Errorf("token: %v", err)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		keys := make([]string, 0, len(c))
+		for k := range c {
+			keys = append(keys, k)
+		}
+		assert.ElementsMatch(t, []string{"hash", "internal", "up", "lim", "exp"}, keys, "a service token is no viewer's")
+		_, exp := c["exp"]
+		lim, _ := c["lim"].(float64)
+		if !exp || c["internal"] != true || c["up"] != "add" || c["hash"] != uploadKind0 || lim <= 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if lim != 1 {
+			t.Errorf("lim %v, want 1", lim)
+		}
+		w.WriteHeader(status)
+	}
+}
+
+// uploadCallWeb is newPrivateWeb whose uploads go to a fake THP serving h.
+func uploadCallWeb(t *testing.T, h http.HandlerFunc) (http.Handler, *Web, *fakeTHP) {
+	t.Helper()
+	f := newFakeTHP(t, h)
+	hh, w, _, _ := newPrivateWeb(t)
+	w.rm.uploads = f.manifest("/")
+	return hh, w, f
 }
 
 func TestUploadTokenWire(t *testing.T) {
@@ -272,7 +334,7 @@ func TestUploadEndpointsNeedInternal(t *testing.T) {
 			{"no secret", signedWith(t, internal, ""), "", true},
 		} {
 			t.Run(route.method+"/"+tc.name, func(t *testing.T) {
-				h, w, _, _ := newPrivateWeb(t)
+				h, w, f := uploadCallWeb(t, seederAnswer(t, "/", 204))
 				if tc.noSecret {
 					w.secret = ""
 				}
@@ -283,13 +345,201 @@ func TestUploadEndpointsNeedInternal(t *testing.T) {
 				rec := send(t, h, route.method, target, tc.token, uploadTokenBody(nil))
 				require.Equal(t, 403, rec.Code, rec.Body.String())
 				assert.Equal(t, ErrorResponse{Error: "internal only"}, errorBody(t, rec))
+				assert.Equal(t, int32(0), f.hits.Load(), "nothing reaches THP")
 			})
 		}
 		t.Run(route.method+"/internal", func(t *testing.T) {
-			h, _, _, _ := newPrivateWeb(t)
+			h, _, _ := uploadCallWeb(t, seederAnswer(t, "/", 204))
 			rec := send(t, h, route.method, route.path, internalToken(t), uploadTokenBody(nil))
 			require.Equal(t, route.ok, rec.Code, rec.Body.String())
 		})
+	}
+	// The gate comes before :id: no X-Token is a 403 whatever the ID.
+	for _, m := range uploadCallMethods {
+		t.Run(m.method+"/bad id, no token", func(t *testing.T) {
+			h, _, f := uploadCallWeb(t, seederAnswer(t, "/", 204))
+			rec := send(t, h, m.method, "/internal/uploads/"+uploadKind1, "", nil)
+			require.Equal(t, 403, rec.Code, rec.Body.String())
+			assert.Equal(t, ErrorResponse{Error: "internal only"}, errorBody(t, rec))
+			assert.Equal(t, int32(0), f.hits.Load())
+		})
+	}
+}
+
+func TestUploadCallRequest(t *testing.T) {
+	for _, prefix := range []string{"/", "/torrent-http-proxy/"} {
+		for _, m := range uploadCallMethods {
+			t.Run(m.method+prefix, func(t *testing.T) {
+				f := newFakeTHP(t, func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, m.method, r.Method)
+					seederAnswer(t, prefix, 204)(w, r)
+				})
+				before := time.Now().Unix()
+				code, err := f.manifest(prefix).Call(context.Background(), m.method, uploadKind0)
+				after := time.Now().Unix()
+				require.NoError(t, err)
+				assert.Equal(t, 204, code)
+				assert.Equal(t, int32(1), f.hits.Load())
+				_, q := f.last()
+				c, err := parseToken(q.Get("token"), tokenTestSecret)
+				require.NoError(t, err)
+				exp, _ := c["exp"].(float64)
+				assert.True(t, before+60 <= int64(exp) && int64(exp) <= after+60, "exp %v, now %v..%v", exp, before, after)
+			})
+		}
+	}
+	for _, m := range uploadCallMethods {
+		t.Run(m.method+"/no api key", func(t *testing.T) {
+			f := newFakeTHP(t, thpAnswer(204, ""))
+			mf := f.manifest("/")
+			mf.apiKey = ""
+			code, err := mf.Call(context.Background(), m.method, uploadKind0)
+			require.NoError(t, err)
+			assert.Equal(t, 204, code)
+			_, q := f.last()
+			assert.NotContains(t, q, "api-key")
+		})
+	}
+}
+
+// Only 204 and 410 pass through. Any other answer is a 502 by type (Review
+// Focus 1: never a 404, which web-ui reads as "rest-api has no route"), a
+// call that fails or runs out of time is a 503.
+func TestUploadCallAnswers(t *testing.T) {
+	slow := func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(200 * time.Millisecond):
+			thpAnswer(200, "")(w, r)
+		case <-r.Context().Done():
+		}
+	}
+	outcomes := []string{outcomeOK, outcomeNotFound, outcomeForbidden, outcomeTimeout, outcomeCanceled, outcomeError}
+	for _, c := range []struct {
+		name   string
+		seeder int              // seederAnswer's status, when h is nil
+		h      http.HandlerFunc // THP
+		prep   func(w *Web, f *fakeTHP)
+		code   int
+		body   string // the error; "" = no body
+		// outcome is the call's label in the upstream metrics; "" = no call
+		outcome string
+	}{
+		{"204", 204, nil, nil, 204, "", outcomeOK},
+		{"410", 410, nil, nil, 410, "", outcomeNotFound},
+		{"403", 403, nil, nil, 502, "seeder status 403", outcomeForbidden},
+		{"404", 0, thpAnswer(404, "not found"), nil, 502, "seeder status 404", outcomeNotFound},
+		{"405", 0, thpAnswer(405, ""), nil, 502, "seeder status 405", outcomeError},
+		{"500", 0, thpAnswer(500, ""), nil, 502, "seeder status 500", outcomeError},
+		{"507", 0, thpAnswer(507, ""), nil, 502, "seeder status 507", outcomeError},
+		{"slow", 0, slow, func(w *Web, _ *fakeTHP) { w.rm.uploads.callTimeout = 50 * time.Millisecond }, 503, "upload proxy unavailable", outcomeTimeout},
+		{"closed", 204, nil, func(_ *Web, f *fakeTHP) { f.Close() }, 503, "upload proxy unavailable", outcomeError},
+		{"no target", 204, nil, func(w *Web, _ *fakeTHP) { w.rm.uploads = nil }, 503, "uploads are off: no proxy target", ""},
+	} {
+		for _, m := range uploadCallMethods {
+			t.Run(c.name+"/"+m.method, func(t *testing.T) {
+				th := c.h
+				if th == nil {
+					th = seederAnswer(t, "/", c.seeder)
+				}
+				h, w, f := uploadCallWeb(t, th)
+				if c.prep != nil {
+					c.prep(w, f)
+				}
+				counts := func() map[string]float64 {
+					out := map[string]float64{}
+					for _, o := range outcomes {
+						out[o] = counter(t, upstreamRequestsTotal.WithLabelValues(upstreamTorrentHTTPProxy, m.metric, o))
+					}
+					return out
+				}
+				want := counts()
+				if c.outcome != "" {
+					want[c.outcome]++
+				}
+
+				rec := send(t, h, m.method, "/internal/uploads/"+uploadKind0, internalToken(t), nil)
+				require.Equal(t, c.code, rec.Code, rec.Body.String())
+				if c.body == "" {
+					assert.Equal(t, 0, rec.Body.Len(), rec.Body.String())
+				} else {
+					assert.Equal(t, ErrorResponse{Error: c.body}, errorBody(t, rec))
+				}
+				assert.Equal(t, want, counts())
+				if c.outcome == "" {
+					assert.Equal(t, int32(0), f.hits.Load())
+				}
+			})
+		}
+	}
+}
+
+// Review Focus 4: only a kind-0 upload ID goes to THP.
+func TestUploadCallBadID(t *testing.T) {
+	for _, id := range []string{uploadKind1, strings.ToUpper(uploadKind0), uploadKind0[:39], uploadKind0 + "0",
+		"token", "..%2F" + uploadKind0} {
+		for _, m := range uploadCallMethods {
+			t.Run(m.method+"/"+id, func(t *testing.T) {
+				h, _, f := uploadCallWeb(t, thpAnswer(204, ""))
+				rec := send(t, h, m.method, "/internal/uploads/"+id, internalToken(t), nil)
+				require.Equal(t, 400, rec.Code, rec.Body.String())
+				assert.Equal(t, ErrorResponse{Error: "upload: bad id"}, errorBody(t, rec))
+				assert.Equal(t, int32(0), f.hits.Load())
+			})
+		}
+	}
+}
+
+// The call's URL carries the service token, which seals and deletes the whole
+// upload, and the API key; neither reaches the response or the log, a
+// cancellation's 499 line included.
+func TestUploadCallErrorsHideToken(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		prep func(f *fakeTHP)
+		gone bool // the request's context is canceled before it is served
+		code int
+	}{
+		{"403 of the seeder", func(*fakeTHP) {}, false, 502},
+		{"closed", func(f *fakeTHP) { f.Close() }, false, 503},
+		{"client gone", func(*fakeTHP) {}, true, statusClientClosedRequest},
+	} {
+		for _, m := range uploadCallMethods {
+			t.Run(c.name+"/"+m.method, func(t *testing.T) {
+				hook := test.NewGlobal()
+				defer hook.Reset()
+				h, _, f := uploadCallWeb(t, seederAnswer(t, "/", 403))
+				c.prep(f)
+				req := httptest.NewRequest(m.method, "/internal/uploads/"+uploadKind0, nil)
+				req.Header.Set("X-Token", internalToken(t))
+				if c.gone {
+					ctx, cancel := context.WithCancel(req.Context())
+					cancel()
+					req = req.WithContext(ctx)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				require.Equal(t, c.code, rec.Code, rec.Body.String())
+
+				require.NotEmpty(t, hook.AllEntries(), "the failure is logged")
+				texts := []string{rec.Body.String()}
+				for _, e := range hook.AllEntries() {
+					texts = append(texts, e.Message)
+					for k, v := range e.Data {
+						texts = append(texts, k+"="+fmt.Sprint(v))
+					}
+				}
+				for _, s := range texts {
+					assert.NotContains(t, s, "token=")
+					assert.NotContains(t, s, uploadAPIKey)
+				}
+				if c.gone {
+					for _, e := range hook.AllEntries() {
+						assert.GreaterOrEqual(t, e.Level, logrus.InfoLevel, "a client that left is not a warning or an error: %s", e.Message)
+					}
+					assert.Equal(t, "client closed request", hook.LastEntry().Message)
+				}
+			})
+		}
 	}
 }
 
