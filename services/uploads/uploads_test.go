@@ -32,3 +32,20 @@ func TestPredicates(t *testing.T) {
 		}
 	}
 }
+
+func TestNewID(t *testing.T) {
+	seen := map[string]bool{}
+	for range 1000 {
+		id := NewID()
+		if len(id) != 40 || strings.Trim(id, "0123456789abcdef") != "" {
+			t.Fatalf("%q is not 40 lower-case hex", id)
+		}
+		if !strings.HasPrefix(id, "9c5db5752b7c") || id[12] != '0' || !Owned(id) {
+			t.Fatalf("%q is not an upload ID of kind 0", id)
+		}
+		if seen[id] {
+			t.Fatalf("%q twice", id)
+		}
+		seen[id] = true
+	}
+}

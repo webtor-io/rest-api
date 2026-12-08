@@ -4,7 +4,11 @@
 // same test vectors: no dependencies, so the copies stay word for word.
 package uploads
 
-import "strings"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"strings"
+)
 
 const prefix = "9c5db5752b7c"
 
@@ -26,4 +30,12 @@ func HomeHosted(id string) bool {
 // the only one who sees it? Kind 0, a user's upload.
 func Owned(id string) bool {
 	return HomeHosted(id) && id[12] == '0'
+}
+
+// NewID is a new upload ID of kind 0. Only rest-api issues IDs: web-ui asks
+// POST /internal/uploads/token for one.
+func NewID() string {
+	b := make([]byte, 14)
+	rand.Read(b) // never returns an error: on a failure it crashes the process
+	return prefix + "0" + hex.EncodeToString(b)[:27]
 }

@@ -650,6 +650,10 @@ func (s *Web) routes(r *gin.Engine) {
 		ig.GET("/:uid", s.listPrivateTrackers)
 		ig.DELETE("/:uid", s.deletePrivateTrackers)
 	}
+	ug := r.Group("/internal/uploads")
+	{
+		ug.POST("/token", s.postUploadToken)
+	}
 	if s.st != nil {
 		r.GET("/speedtest", s.getSpeedtest)
 	}
