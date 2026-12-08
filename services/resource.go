@@ -685,5 +685,5 @@ func linkInfo(l *tsp.LinkInfo) *LinkInfo {
 	if l == nil {
 		return nil
 	}
-	return &LinkInfo{Kind: l.GetKind(), Host: l.GetHost(), FP: l.GetFp(), FPH: l.GetFph(), Secure: l.GetSecure(), Strong: l.GetStrong()}
+	return &LinkInfo{Kind: l.GetKind(), Host: l.GetHost(), FP: l.GetFp(), FPH: l.GetFph(), Secure: l.GetSecure(), Strong: l.GetStrong(), Desc: l.GetDesc()}
 }
