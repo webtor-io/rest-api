@@ -21,7 +21,7 @@ require (
 	github.com/webtor-io/lazymap v0.0.0-20261021184726-55fd9cba3e7a
 	github.com/webtor-io/link-resolver v0.0.0-20261206222421-6899e7b897e3
 	github.com/webtor-io/magnet2torrent v1.0.1-0.20261205074829-bfc07d4ef953
-	github.com/webtor-io/torrent-store v1.3.1-0.20261207213902-fe79b992b92e
+	github.com/webtor-io/torrent-store v1.4.0
 	golang.org/x/text v0.42.0
 	golang.org/x/time v0.14.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800
