@@ -309,12 +309,22 @@ func TestLinkSource(t *testing.T) {
 		{"  HTTPS://Example.org/t/1\n", "example.org"},
 		{"https://a.b.Example.co.uk/x", "example.co.uk"}, // the public suffix is co.uk
 		{"https://www.example.org./x", "example.org"},    // a fully qualified name
+		// A hosting platform's suffix (the private section of the list) is
+		// the site: the label before it is the user's bucket, tunnel or home.
+		{"https://pub-0123456789abcdef.r2.dev/v.mp4", "r2.dev"},
+		{"https://myhome.duckdns.org:8096/v.mp4", "duckdns.org"},
+		{"https://alice.github.io/v.mp4", "github.io"},
+		{"https://mybucket.s3.eu-west-1.amazonaws.com/v.mp4", "amazonaws.com"},
+		{"https://myname.blogspot.co.uk/x", "blogspot.co.uk"}, // a private suffix under co.uk
+		{"https://a.y.corp/x", "y.corp"},                      // an unlisted top-level domain
+		{"https://city.kawasaki.jp/x", "city.kawasaki.jp"},    // an exception to *.kawasaki.jp
 		{"http://[::1]:80/x", "ip"},
 		{"https://10.0.0.5:8443/x", "ip"},
 		{"http://[fe80::1%25en0]/x", "ip"},
 		{"https://127.1/x", "ip"},  // IPv4 to a browser: the last label is a number
 		{"https://10.0x1/x", "ip"}, // in hex too
 		{"https://co.uk/x", ""},    // a public suffix has no registrable domain
+		{"https://a..org/x", ""},   // nor a host with an empty label before it
 		{"https://localhost:8080/x", ""},
 		{"link:a71016d62482a5939f139a2e6119b74b34ee2998", ""},
 		{"https://", ""},

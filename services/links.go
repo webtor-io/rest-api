@@ -695,11 +695,12 @@ func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.Pro
 }
 
 // linkSource is the site body, an http(s) address, leads to for the log of a
-// refusal: the registrable domain of its host (eTLD+1 by the public suffix
-// list, lower case), or "ip" for an IP address. Subdomain, port, userinfo,
-// path, query and fragment are the user's and never logged; "" for
-// link:<ID>, another scheme, an address that does not parse, has no host or
-// no registrable domain (localhost, a public suffix).
+// refusal: the registrable domain of its host (eTLD+1 by the ICANN section of
+// the public suffix list, lower case), or "ip" for an IP address. A hosting
+// platform's suffix is the site: alice.github.io logs github.io. Subdomain,
+// port, userinfo, path, query and fragment are the user's and never logged;
+// "" for link:<ID>, another scheme, an address that does not parse, has no
+// host or no registrable domain (localhost, co.uk).
 func linkSource(body string) string {
 	u, err := url.Parse(strings.TrimSpace(body))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") { // Parse lowers the scheme
@@ -712,11 +713,18 @@ func linkSource(body string) string {
 	if _, err := netip.ParseAddr(host); err == nil || last != "" && last[0] >= '0' && last[0] <= '9' {
 		return "ip"
 	}
-	d, err := publicsuffix.EffectiveTLDPlusOne(host)
-	if err != nil {
-		return ""
+	// A private suffix (r2.dev, duckdns.org, github.io) gives its tenant to
+	// eTLD+1, and the tenant is the user's: climb to an ICANN suffix or a
+	// single label, and keep the one label before it.
+	ps, icann := publicsuffix.PublicSuffix(host)
+	for !icann && strings.Contains(ps, ".") {
+		ps, icann = publicsuffix.PublicSuffix(ps[strings.IndexByte(ps, '.')+1:])
 	}
-	return d
+	rest, ok := strings.CutSuffix(host, "."+ps)
+	if l := rest[strings.LastIndexByte(rest, '.')+1:]; ok && l != "" {
+		return l + "." + ps
+	}
+	return ""
 }
 
 // linkOutcome is the outcome label of restapi_link_insert_total for what postLink answers.
