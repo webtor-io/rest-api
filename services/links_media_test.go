@@ -5,8 +5,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,7 +99,8 @@ func assertNoPushLink(t *testing.T, ts *TorrentStoreClientMock) {
 
 // postLogged POSTs body with tok through w's routes and returns the answer
 // with the texts it left: the body, gin's access log (it prints a request's
-// errors) and every logrus entry hook got.
+// errors) and every logrus entry hook got, the refusal line without its
+// source, which it checks is scheme://host and nothing more.
 func postLogged(t *testing.T, w *Web, hook *logtest.Hook, tok, body string) (*httptest.ResponseRecorder, []string) {
 	t.Helper()
 	var access bytes.Buffer
@@ -110,6 +113,17 @@ func postLogged(t *testing.T, w *Web, hook *logtest.Hook, tok, body string) (*ht
 	require.NotEmpty(t, access.String())
 	texts := []string{rec.Body.String(), access.String()}
 	for _, e := range hook.AllEntries() {
+		if src, ok := e.Data["source"].(string); ok && e.Message == "link insert refused" {
+			// The one place a host is logged, and only scheme://host: the
+			// rest of the line goes through the callers' needles.
+			u, err := url.Parse(src)
+			require.NoError(t, err)
+			assert.Equal(t, u.Scheme+"://"+u.Host, src, "the source of a refusal is scheme://host only")
+			rest := *e
+			rest.Data = maps.Clone(e.Data)
+			delete(rest.Data, "source")
+			e = &rest
+		}
 		s, err := e.String()
 		require.NoError(t, err)
 		texts = append(texts, s)
@@ -450,8 +464,8 @@ func TestLinkOwnHostsFromEnv(t *testing.T) {
 	}))
 }
 
-// The address is the user's: never in an answer or a log, and its host never
-// in a log, whatever the store answers. The gRPC errors carry the address to
+// The address is the user's: never in an answer or a log, and its host in a
+// log only as the refusal line's source, whatever the store answers. The gRPC errors carry the address to
 // prove only their code is logged.
 func TestLinkMediaNoAddressInAnswerOrLog(t *testing.T) {
 	const addr = "https://files.example.org/secret-dir/b.mp4?k=v"

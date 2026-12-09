@@ -493,6 +493,11 @@ func (s *Web) postLink(g *gin.Context, body string, cl callerClaims) {
 	}
 	linkInsertTotal.WithLabelValues(note.kind, outcome, door, repeat).Inc()
 	if err != nil {
+		f := log.Fields{"outcome": outcome, "kind": note.kind, "door": door}
+		if src := linkSource(body); src != "" {
+			f["source"] = src
+		}
+		log.WithFields(f).Info("link insert refused")
 		g.Error(err)
 		return
 	}
@@ -686,6 +691,18 @@ func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.Pro
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkNone)
 	}
 	return s.storeParsed(g, r, b, cl)
+}
+
+// linkSource is where body, an http(s) address, leads for the log of a
+// refusal: scheme://host[:port] in lower case. Userinfo, path, query and
+// fragment are the user's and never logged; "" for link:<ID>, an address
+// without a host, another scheme or one that does not parse.
+func linkSource(body string) string {
+	u, err := url.Parse(strings.TrimSpace(body))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") { // Parse lowers the scheme
+		return ""
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host)
 }
 
 // linkOutcome is the outcome label of restapi_link_insert_total for what postLink answers.

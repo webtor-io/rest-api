@@ -1,7 +1,6 @@
 package services
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"net"
@@ -14,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/prometheus/client_golang/prometheus"
 	log "github.com/sirupsen/logrus"
@@ -262,6 +260,8 @@ func TestLinkOutcomes(t *testing.T) {
 		}
 		rows = append(rows, r)
 	}
+	hook := test.NewGlobal()
+	defer hook.Reset()
 	for _, c := range rows {
 		t.Run(c.name, func(t *testing.T) {
 			m := probing(c.rep, c.err)
@@ -271,7 +271,22 @@ func TestLinkOutcomes(t *testing.T) {
 			ts.On("Push", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushReply{}, nil).Maybe()
 			inserts := linkInsertTotal.WithLabelValues(cmp.Or(c.kind, "torrent"), c.outcome, "webtor.io", "")
 			before := counter(t, inserts)
+			hook.Reset()
 			rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), "https://example.org/t/1")
+			// One line a refusal, none a success.
+			var refused []*log.Entry
+			for _, e := range hook.AllEntries() {
+				if e.Message == "link insert refused" {
+					refused = append(refused, e)
+				}
+			}
+			if c.status == 200 {
+				assert.Empty(t, refused, "%s: a refusal line, want none", c.name)
+			} else if assert.Len(t, refused, 1, "%s: refusal lines, want 1", c.name) {
+				assert.Equal(t, log.InfoLevel, refused[0].Level)
+				assert.Equal(t, log.Fields{"outcome": c.outcome, "kind": cmp.Or(c.kind, "torrent"), "door": "webtor.io",
+					"source": "https://example.org"}, refused[0].Data)
+			}
 			require.Equal(t, c.status, rec.Code, rec.Body.String())
 			if c.status == 200 {
 				assert.Contains(t, rec.Body.String(), c.body)
@@ -282,6 +297,22 @@ func TestLinkOutcomes(t *testing.T) {
 			assert.EqualValues(t, 1, counter(t, inserts)-before)
 			m.m.AssertNumberOfCalls(t, "Probe", 1)
 		})
+	}
+}
+
+// A refusal's log line names where the address leads, scheme and host, and
+// nothing a user typed after them.
+func TestLinkSource(t *testing.T) {
+	for _, c := range []struct{ body, want string }{
+		{"https://U:P@Src.Example.org:8443/p/abc?k=v#f", "https://src.example.org:8443"},
+		{"  HTTPS://Example.org/t/1\n", "https://example.org"},
+		{"http://[::1]:80/x", "http://[::1]:80"},
+		{"link:a71016d62482a5939f139a2e6119b74b34ee2998", ""},
+		{"https://", ""},
+		{"ftp://example.org/x", ""},
+		{"%zz", ""},
+	} {
+		assert.Equal(t, c.want, linkSource(c.body), "%q", c.body)
 	}
 }
 
@@ -408,7 +439,8 @@ func TestLinkPrivateTorrentPerCaller(t *testing.T) {
 }
 
 // The address is the user's: never in an answer, in logrus or in the access
-// log (which prints a request's errors), whatever comes back.
+// log (which prints a request's errors), whatever comes back. Its host is
+// logged once, as source of the refusal line, and nowhere else.
 func TestLinkNoAddressInAnswerOrLog(t *testing.T) {
 	const addr = "https://src.example.org/secret-path?k=v"
 	hook := test.NewGlobal()
@@ -434,27 +466,27 @@ func TestLinkNoAddressInAnswerOrLog(t *testing.T) {
 		{"signed", refusalReply("none"), nil, "webtor.io", "https://u:p@src.example.org/secret-path?k=v"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			var access bytes.Buffer
 			_, w, _ := linkWeb(t, probing(c.rep, c.err), "webtor.io")
-			gin.DefaultWriter = &access // taken when the router is built; newPrivateWeb's cleanup restores it
-			r := newRouter()
-			r.Use(w.errorHandler)
-			w.routes(r)
-			hook.Reset()
-			rec := sendCtx(context.Background(), r, siteToken(t, c.tok, "", ""), c.body)
+			rec, texts := postLogged(t, w, hook, siteToken(t, c.tok, "", ""), c.body)
 			require.GreaterOrEqual(t, rec.Code, 400)
-			texts := []string{rec.Body.String(), access.String()}
-			for _, e := range hook.AllEntries() {
-				s, err := e.String()
-				require.NoError(t, err)
-				texts = append(texts, s)
-			}
-			require.NotEmpty(t, access.String())
-			for _, s := range texts {
-				for _, needle := range []string{"secret-path", "k=v", "src.example.org"} {
+			for _, s := range texts { // the refusal line without its source, checked below
+				for _, needle := range []string{"secret-path", "k=v", "u:p", "src.example.org"} {
 					assert.NotContains(t, s, needle)
 				}
 			}
+			var refused []*log.Entry
+			for _, e := range hook.AllEntries() {
+				if e.Message == "link insert refused" {
+					refused = append(refused, e)
+				}
+			}
+			require.Len(t, refused, 1)
+			assert.Equal(t, "https://src.example.org", refused[0].Data["source"])
+			door := "webtor.io"
+			if c.tok != door {
+				door = "other"
+			}
+			assert.Equal(t, door, refused[0].Data["door"])
 		})
 	}
 }
