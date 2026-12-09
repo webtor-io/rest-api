@@ -341,3 +341,76 @@ func TestVaultModTorrentTilde(t *testing.T) {
 	}
 	assert.Equal(t, 1, skips)
 }
+
+// vaultPartialBuilder is vaultExportBuilder (role free) under VAULT_TORRENTS
+// with its Vault on srv; calls are srv's.
+func vaultPartialBuilder(t *testing.T, srv *httptest.Server) *URLBuilder {
+	t.Helper()
+	ub, _, _ := vaultExportBuilder(t, 0, "free")
+	ub.vc = newVaultCopies(srv.URL, srv.Client())
+	ub.vc.torrents = true
+	return ub
+}
+
+// Owner's decision 09.12, for both classes: a file of a resource Vault holds
+// whole gets ~v; of a resource it holds in part, only a file Vault holds; of a
+// resource it does not hold, none, and Vault is asked once (the root), so
+// torrents without any copy do not double Vault's and PG's calls.
+func TestVaultModPartialCopy(t *testing.T) {
+	for _, cl := range []struct{ name, id, prefix string }{
+		{"link", linkTestID, "/link/" + linkTestID},
+		{"torrent", torrentID, "/" + torrentID},
+	} {
+		w := "/webseed/" + cl.id
+		root, e1, e2 := "HEAD "+w+"/", "HEAD "+w+"/dir/b.mkv", "HEAD "+w+"/b.mp4"
+		build := func(t *testing.T, ub *URLBuilder, item *ListItem) string {
+			t.Helper()
+			u, err := ub.Build(&Resource{ID: cl.id, Name: item.Name}, item, stubParamGetter{}, ExportTypeDownload)
+			require.NoError(t, err)
+			return u.Path
+		}
+		t.Run(cl.name+", whole", func(t *testing.T) {
+			srv, calls := vaultPartialStub(t, http.StatusOK, nil)
+			ub := vaultPartialBuilder(t, srv)
+			assert.Equal(t, cl.prefix+"/dir/b.mkv~v/b.mkv", build(t, ub, vaultDirMKV))
+			assert.Equal(t, cl.prefix+"/b.mp4~v/b.mp4", build(t, ub, vaultMP4))
+			assert.Equal(t, []string{root}, calls())
+		})
+		t.Run(cl.name+", partial, the file stored", func(t *testing.T) {
+			srv, calls := vaultPartialStub(t, http.StatusNotFound, map[string]int{w + "/dir/b.mkv": http.StatusOK})
+			ub := vaultPartialBuilder(t, srv)
+			assert.Equal(t, cl.prefix+"/dir/b.mkv~v/b.mkv", build(t, ub, vaultDirMKV))
+			assert.Equal(t, cl.prefix+"/b.mp4", build(t, ub, vaultMP4), "another file of the resource, not in Vault")
+			assert.Equal(t, []string{root, e1, e2}, calls())
+		})
+		t.Run(cl.name+", partial, the file not stored", func(t *testing.T) {
+			srv, calls := vaultPartialStub(t, http.StatusNotFound, map[string]int{w + "/b.mp4": http.StatusOK})
+			ub := vaultPartialBuilder(t, srv)
+			assert.Equal(t, cl.prefix+"/dir/b.mkv", build(t, ub, vaultDirMKV))
+			assert.Equal(t, []string{root, e1}, calls())
+		})
+		t.Run(cl.name+", no resource", func(t *testing.T) {
+			srv, calls := vaultStub(t, http.StatusNotFound)
+			ub := vaultPartialBuilder(t, srv)
+			assert.Equal(t, cl.prefix+"/dir/b.mkv", build(t, ub, vaultDirMKV))
+			assert.Equal(t, cl.prefix+"/b.mp4", build(t, ub, vaultMP4))
+			assert.Equal(t, []string{root}, calls(), "exactly one HEAD")
+		})
+		t.Run(cl.name+", partial, ~ in the stored file's path", func(t *testing.T) {
+			tilde := "Show ~ Part:1 (2020).mp4"
+			item := &ListItem{Name: tilde, PathStr: "/S~1:2/" + tilde, Path: []string{"S~1:2", tilde}, Type: ListTypeFile, Ext: "mp4", MediaFormat: Video}
+			srv, _ := vaultPartialStub(t, http.StatusNotFound, map[string]int{w + item.PathStr: http.StatusOK})
+			ub := vaultPartialBuilder(t, srv)
+			hook := test.NewGlobal()
+			assert.Equal(t, cl.prefix+"/S~1:2/"+tilde, build(t, ub, item))
+			skips := 0
+			for _, e := range hook.AllEntries() {
+				assert.NotContains(t, e.Message+" "+fmt.Sprint(e.Data), "Part", "the line carries no path")
+				if e.Message == vaultTildeSkips {
+					skips++
+				}
+			}
+			assert.Equal(t, 1, skips)
+		})
+	}
+}

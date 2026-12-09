@@ -157,6 +157,8 @@ func TestVaultCopiesStartup(t *testing.T) {
 	}
 }
 
+// A root without X-Vault-Partial is the whole answer: "not stored" (the 404 of
+// almost every torrent) asks Vault once, never for the file.
 func TestVaultCopiesStored(t *testing.T) {
 	for _, c := range []struct {
 		name    string
@@ -177,8 +179,8 @@ func TestVaultCopiesStored(t *testing.T) {
 			counter := upstreamRequestsTotal.WithLabelValues(upstreamVault, copyCheckMethod, c.outcome)
 			before := testutil.ToFloat64(counter)
 			vc := newVaultCopies(srv.URL, srv.Client())
-			assert.Equal(t, c.want, vc.Stored(linkTestID))
-			assert.Equal(t, c.want, vc.Stored(linkTestID))
+			assert.Equal(t, c.want, vc.Stored(linkTestID, "/b.mp4"))
+			assert.Equal(t, c.want, vc.Stored(linkTestID, "/b.mp4"))
 			assert.Equal(t, []string{"HEAD /webseed/" + linkTestID + "/"}, calls())
 			assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
 			warns := 0
@@ -196,7 +198,7 @@ func TestVaultCopiesTrailingSlash(t *testing.T) {
 	vc, _, err := vaultCopiesFromEnv(t, map[string]string{"VAULT_URL": srv.URL + "/"})
 	require.NoError(t, err)
 	require.NotNil(t, vc)
-	assert.True(t, vc.Stored(linkTestID))
+	assert.True(t, vc.Stored(linkTestID, "/b.mp4"))
 	assert.Equal(t, []string{"HEAD /webseed/" + linkTestID + "/"}, calls())
 }
 
@@ -214,7 +216,7 @@ func TestVaultCopiesSilentVault(t *testing.T) {
 	before := testutil.ToFloat64(counter)
 	vc := newVaultCopies(srv.URL, srv.Client())
 	start := time.Now()
-	assert.False(t, vc.Stored(linkTestID))
+	assert.False(t, vc.Stored(linkTestID, "/b.mp4"))
 	assert.Less(t, time.Since(start), 1100*time.Millisecond)
 	assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
 }
@@ -224,11 +226,11 @@ func TestVaultCopiesErrorExpires(t *testing.T) {
 	discardLog(t)
 	srv, calls := vaultStub(t, http.StatusInternalServerError)
 	vc := newVaultCopies(srv.URL, srv.Client())
-	assert.False(t, vc.Stored(linkTestID))
-	assert.False(t, vc.Stored(linkTestID))
+	assert.False(t, vc.Stored(linkTestID, "/b.mp4"))
+	assert.False(t, vc.Stored(linkTestID, "/b.mp4"))
 	assert.Len(t, calls(), 1)
 	time.Sleep(vaultCopiesErrorTTL + 200*time.Millisecond)
-	assert.False(t, vc.Stored(linkTestID))
+	assert.False(t, vc.Stored(linkTestID, "/b.mp4"))
 	assert.Len(t, calls(), 2)
 }
 
@@ -240,9 +242,134 @@ func TestVaultCopiesDeadVault(t *testing.T) {
 	srv.Close()
 	counter := upstreamRequestsTotal.WithLabelValues(upstreamVault, copyCheckMethod, outcomeError)
 	before := testutil.ToFloat64(counter)
-	assert.False(t, newVaultCopies(base, http.DefaultClient).Stored(linkTestID))
+	assert.False(t, newVaultCopies(base, http.DefaultClient).Stored(linkTestID, "/b.mp4"))
 	assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
 	assert.Equal(t, 1, vaultCheckWarns(t, hook))
+}
+
+// vaultPartialStub is Vault holding a resource in part: a root /webseed/<id>/
+// answers root with X-Vault-Partial: 1, a file files[its decoded path] (absent:
+// 404). calls are "METHOD path", the path decoded, plus "?query" when a query
+// reached Vault.
+func vaultPartialStub(t *testing.T, root int, files map[string]int) (srv *httptest.Server, calls func() []string) {
+	var mu sync.Mutex
+	var got []string
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := r.Method + " " + r.URL.Path
+		if r.URL.RawQuery != "" {
+			call += "?" + r.URL.RawQuery
+		}
+		mu.Lock()
+		got = append(got, call)
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/") {
+			w.Header().Set("X-Vault-Partial", "1")
+			w.WriteHeader(root)
+			return
+		}
+		code, ok := files[r.URL.Path]
+		if !ok {
+			code = http.StatusNotFound
+		}
+		w.WriteHeader(code)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+}
+
+// fileCopyChecks sums the file step's upstream counter over its outcomes.
+func fileCopyChecks() float64 {
+	n := 0.0
+	for _, o := range []string{outcomeOK, outcomeNotFound, outcomeError, outcomeTimeout} {
+		n += testutil.ToFloat64(upstreamRequestsTotal.WithLabelValues(upstreamVault, fileCopyCheckMethod, o))
+	}
+	return n
+}
+
+// Owner's decision 09.12: the whole resource first, then the file. Only a
+// root 404 with X-Vault-Partial asks for the file; each answer is kept, so a
+// second Stored asks nothing.
+func TestVaultCopiesPartial(t *testing.T) {
+	root := "HEAD /webseed/" + linkTestID + "/"
+	file := "/webseed/" + linkTestID + "/dir/b.mkv"
+	for _, c := range []struct {
+		name    string
+		root    int
+		files   map[string]int
+		want    bool
+		calls   []string
+		outcome string // the file step's; "": not asked
+		warns   int
+	}{
+		{"file stored", http.StatusNotFound, map[string]int{file: http.StatusOK}, true, []string{root, "HEAD " + file}, outcomeOK, 0},
+		{"file not stored", http.StatusNotFound, map[string]int{"/webseed/" + linkTestID + "/dir/c.mkv": http.StatusOK}, false, []string{root, "HEAD " + file}, outcomeNotFound, 0},
+		{"file check fails", http.StatusNotFound, map[string]int{file: http.StatusInternalServerError}, false, []string{root, "HEAD " + file}, outcomeError, 1},
+		{"whole", http.StatusOK, map[string]int{file: http.StatusNotFound}, true, []string{root}, "", 0},
+		{"root fails, header ignored", http.StatusInternalServerError, map[string]int{file: http.StatusOK}, false, []string{root}, "", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			discardLog(t)
+			hook := test.NewGlobal()
+			srv, calls := vaultPartialStub(t, c.root, c.files)
+			before := fileCopyChecks()
+			var counter float64
+			if c.outcome != "" {
+				counter = testutil.ToFloat64(upstreamRequestsTotal.WithLabelValues(upstreamVault, fileCopyCheckMethod, c.outcome))
+			}
+			vc := newVaultCopies(srv.URL, srv.Client())
+			assert.Equal(t, c.want, vc.Stored(linkTestID, "/dir/b.mkv"))
+			assert.Equal(t, c.want, vc.Stored(linkTestID, "/dir/b.mkv"))
+			assert.Equal(t, c.calls, calls())
+			if c.outcome != "" {
+				assert.EqualValues(t, 1, fileCopyChecks()-before)
+				assert.EqualValues(t, 1, testutil.ToFloat64(upstreamRequestsTotal.WithLabelValues(upstreamVault, fileCopyCheckMethod, c.outcome))-counter)
+			} else {
+				assert.EqualValues(t, 0, fileCopyChecks()-before)
+			}
+			assert.Equal(t, c.warns, vaultCheckWarns(t, hook))
+		})
+	}
+}
+
+// The file's answer is kept per (id, path), the root's per id: two files of a
+// resource Vault holds in part cost one root and one HEAD each.
+func TestVaultCopiesPartialPerFile(t *testing.T) {
+	discardLog(t)
+	w := "/webseed/" + linkTestID
+	srv, calls := vaultPartialStub(t, http.StatusNotFound, map[string]int{w + "/e1.mkv": http.StatusOK})
+	vc := newVaultCopies(srv.URL, srv.Client())
+	for range 2 {
+		assert.True(t, vc.Stored(linkTestID, "/e1.mkv"))
+		assert.False(t, vc.Stored(linkTestID, "/e2.mkv"))
+	}
+	assert.Equal(t, []string{"HEAD " + w + "/", "HEAD " + w + "/e1.mkv", "HEAD " + w + "/e2.mkv"}, calls())
+}
+
+// The file is asked by its exact path: a space, "#", "?" and "%" are escaped,
+// so Vault reads the name rest-api listed (resource_file.path) and no query.
+func TestVaultCopiesFilePathEscaping(t *testing.T) {
+	discardLog(t)
+	for _, p := range []string{
+		"/a b.mkv",
+		"/#1.mkv",
+		"/what?.mkv",
+		"/100%.mkv",
+		"/50%25.mkv",
+		"/S01 #2?/e 1 #1?%.mkv",
+		"/a+b,c;d=e@f:g&h$i.mkv",
+	} {
+		t.Run(p, func(t *testing.T) {
+			w := "/webseed/" + linkTestID + p
+			srv, calls := vaultPartialStub(t, http.StatusNotFound, map[string]int{w: http.StatusOK})
+			vc := newVaultCopies(srv.URL, srv.Client())
+			assert.True(t, vc.Stored(linkTestID, p))
+			assert.Equal(t, []string{"HEAD /webseed/" + linkTestID + "/", "HEAD " + w}, calls())
+		})
+	}
 }
 
 // modClassVectors is word for word the table of Vault's modClass test (url-import

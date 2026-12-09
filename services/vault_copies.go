@@ -20,8 +20,16 @@ const (
 	vaultTorrentsFlag = "vault-torrents"
 )
 
-// copyCheckMethod names the copy check in the upstream metrics.
-const copyCheckMethod = "CopyCheck"
+// The two steps of the copy check in the upstream metrics: the resource's
+// root, then, for a resource Vault holds in part, the file.
+const (
+	copyCheckMethod     = "CopyCheck"
+	fileCopyCheckMethod = "FileCopyCheck"
+)
+
+// vaultPartialHeader is "1" on the 404 of a /webseed/<id>/ root whose resource
+// is in Vault, not being deleted and not wholly stored (vault 8c43326).
+const vaultPartialHeader = "X-Vault-Partial"
 
 const (
 	vaultCopyCheckTimeout = time.Second
@@ -51,14 +59,28 @@ func RegisterVaultCopiesFlags(f []cli.Flag) []cli.Flag {
 	})
 }
 
-// VaultCopies answers whether Vault keeps a copy of a resource: its
-// /webseed/<id>/ root answers 200 only to a stored one.
+// VaultCopies answers whether Vault keeps a copy of a resource's file, in two
+// steps (owner's decision 09.12). The /webseed/<id>/ root answers 200 only to
+// a resource stored whole; its 404 says X-Vault-Partial: 1 when the resource is
+// in Vault but not wholly stored, and only then is /webseed/<id>/<path> asked,
+// which answers 200 to a stored file. A resource Vault does not hold, almost
+// every torrent, costs one request.
 type VaultCopies struct {
 	base     string // VAULT_URL without the trailing "/"
 	torrents bool   // VAULT_TORRENTS: torrents get ~v as well as links
 	cl       *http.Client
-	m        *lazymap.LazyMap[bool]
+	roots    *lazymap.LazyMap[copyRoot] // per id
+	files    *lazymap.LazyMap[bool]     // per /webseed/<id>/<escaped path>
 }
+
+// copyRoot is what a /webseed/<id>/ root answered.
+type copyRoot int
+
+const (
+	rootNone    copyRoot = iota // 404 without X-Vault-Partial, or the check failed
+	rootWhole                   // 200
+	rootPartial                 // 404 with X-Vault-Partial: 1: ask for the file
+)
 
 // NewVaultCopies is nil without VAULT_URL, whatever VAULT_TORRENTS says:
 // "" is the rollback of E3, and it must not fail the start. A VAULT_URL that
@@ -109,27 +131,53 @@ func validVaultURL(raw string) bool {
 func newVaultCopies(base string, cl *http.Client) *VaultCopies {
 	noRedirects := *cl
 	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	cfg := &lazymap.Config{
+		Expire:      vaultCopiesTTL,
+		ErrorExpire: vaultCopiesErrorTTL,
+		StoreErrors: true,
+		Capacity:    vaultCopiesCapacity,
+	}
 	return &VaultCopies{
-		base: base,
-		cl:   &noRedirects,
-		m: lazymap.New[bool](&lazymap.Config{
-			Expire:      vaultCopiesTTL,
-			ErrorExpire: vaultCopiesErrorTTL,
-			StoreErrors: true,
-			Capacity:    vaultCopiesCapacity,
-		}),
+		base:  base,
+		cl:    &noRedirects,
+		roots: lazymap.New[copyRoot](cfg),
+		files: lazymap.New[bool](cfg),
 	}
 }
 
-// Stored is false whenever the check fails: the export then goes without ~v,
-// to the source, rather than failing every link while Vault is down.
-func (s *VaultCopies) Stored(id string) bool {
-	stored, _ := s.m.Get(id, func() (bool, error) { return s.check(id) })
+// Stored is false whenever a check fails: the export then goes without ~v,
+// to the source, rather than failing every link while Vault is down. path is
+// the file's path in the resource, "/dir/name" as listed.
+func (s *VaultCopies) Stored(id, path string) bool {
+	root, _ := s.roots.Get(id, func() (copyRoot, error) { return s.checkRoot(id) })
+	if root != rootPartial {
+		return root == rootWhole
+	}
+	// Escaped by segment: Vault reads "/dir/name" back, and a "#", "?" or "%"
+	// in a name neither cuts the path nor changes it.
+	p := (&url.URL{Path: "/webseed/" + id + "/" + strings.TrimPrefix(path, "/")}).EscapedPath()
+	stored, _ := s.files.Get(p, func() (bool, error) {
+		code, _, err := s.head(fileCopyCheckMethod, p)
+		return copyStored(id, code, err)
+	})
 	return stored
 }
 
-func (s *VaultCopies) check(id string) (bool, error) {
-	code, err := s.head(id)
+func (s *VaultCopies) checkRoot(id string) (copyRoot, error) {
+	code, partial, err := s.head(copyCheckMethod, "/webseed/"+id+"/")
+	whole, err := copyStored(id, code, err)
+	switch {
+	case whole:
+		return rootWhole, nil
+	case err == nil && partial: // a 404
+		return rootPartial, nil
+	}
+	return rootNone, err
+}
+
+// copyStored reads a check's answer: 200 stored, 404 not, anything else an
+// error, logged without the path.
+func copyStored(id string, code int, err error) (bool, error) {
 	switch {
 	case err != nil:
 		log.WithField("id", id).WithError(err).Warn(vaultCopyCheckFailed)
@@ -144,20 +192,21 @@ func (s *VaultCopies) check(id string) (bool, error) {
 	return false, err
 }
 
-// head returns Vault's status for the copy root. Its error carries no URL.
-func (s *VaultCopies) head(id string) (int, error) {
+// head returns Vault's status for path and whether it says X-Vault-Partial.
+// Its error carries no URL.
+func (s *VaultCopies) head(method, path string) (int, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCopyCheckTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.base+"/webseed/"+id+"/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.base+path, nil)
 	if err != nil {
-		return 0, withoutURL(err)
+		return 0, false, withoutURL(err)
 	}
 	start := time.Now()
 	res, err := s.cl.Do(req)
-	observeUpstream(upstreamVault, copyCheckMethod, httpOutcome(res, err), start)
+	observeUpstream(upstreamVault, method, httpOutcome(res, err), start)
 	if err != nil {
-		return 0, withoutURL(err)
+		return 0, false, withoutURL(err)
 	}
 	_ = res.Body.Close()
-	return res.StatusCode, nil
+	return res.StatusCode, res.Header.Get(vaultPartialHeader) == "1", nil
 }

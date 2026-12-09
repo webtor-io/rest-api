@@ -284,7 +284,7 @@ func (s *BaseURLBuilder) BuildBaseURL(i *MyURL) (u *MyURL, err error) {
 	// ?download. A token that does not parse adds nothing: VAULT_URL must never
 	// fail an export.
 	if s.vc != nil && s.vc.For(s.r.ID) && s.i.Type == ListTypeFile {
-		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID) {
+		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID, s.i.PathStr) {
 			if strings.Contains(s.i.PathStr, ServiceSeparator) {
 				// thp's URL parser carries a "~x:y" segment's extra into the
 				// next mod it knows, and ~v would answer 400: such a file is
