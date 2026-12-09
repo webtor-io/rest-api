@@ -27,6 +27,7 @@ import (
 	lrp "github.com/webtor-io/link-resolver/proto"
 	m2tp "github.com/webtor-io/magnet2torrent/proto"
 	"github.com/webtor-io/torrent-store/links"
+	"golang.org/x/net/publicsuffix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -693,16 +694,29 @@ func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.Pro
 	return s.storeParsed(g, r, b, cl)
 }
 
-// linkSource is where body, an http(s) address, leads for the log of a
-// refusal: scheme://host[:port] in lower case. Userinfo, path, query and
-// fragment are the user's and never logged; "" for link:<ID>, an address
-// without a host, another scheme or one that does not parse.
+// linkSource is the site body, an http(s) address, leads to for the log of a
+// refusal: the registrable domain of its host (eTLD+1 by the public suffix
+// list, lower case), or "ip" for an IP address. Subdomain, port, userinfo,
+// path, query and fragment are the user's and never logged; "" for
+// link:<ID>, another scheme, an address that does not parse, has no host or
+// no registrable domain (localhost, a public suffix).
 func linkSource(body string) string {
 	u, err := url.Parse(strings.TrimSpace(body))
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") { // Parse lowers the scheme
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") { // Parse lowers the scheme
 		return ""
 	}
-	return u.Scheme + "://" + strings.ToLower(u.Host)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	// A last label that starts with a digit makes the host IPv4 to a browser
+	// (127.1, 10.0x1); no top-level domain does.
+	last := host[strings.LastIndexByte(host, '.')+1:]
+	if _, err := netip.ParseAddr(host); err == nil || last != "" && last[0] >= '0' && last[0] <= '9' {
+		return "ip"
+	}
+	d, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return ""
+	}
+	return d
 }
 
 // linkOutcome is the outcome label of restapi_link_insert_total for what postLink answers.

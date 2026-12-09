@@ -132,7 +132,7 @@ var (
 	// Redis error or timeout) for created, existing and existing_mismatch, ""
 	// for the rest. Series are created at 0 by newLinks. Every refused insert
 	// also logs one Info line, "link insert refused": outcome, kind, door and
-	// source (scheme://host only).
+	// source (the address's registrable domain or ip, nothing more).
 	linkInsertTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricsNamespace,
 		Subsystem: "link",

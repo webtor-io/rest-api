@@ -5,10 +5,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/publicsuffix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -99,8 +98,8 @@ func assertNoPushLink(t *testing.T, ts *TorrentStoreClientMock) {
 
 // postLogged POSTs body with tok through w's routes and returns the answer
 // with the texts it left: the body, gin's access log (it prints a request's
-// errors) and every logrus entry hook got, the refusal line without its
-// source, which it checks is scheme://host and nothing more.
+// errors) and every logrus entry hook got. It checks the source of the
+// refusal line is a registrable domain or ip, nothing more.
 func postLogged(t *testing.T, w *Web, hook *logtest.Hook, tok, body string) (*httptest.ResponseRecorder, []string) {
 	t.Helper()
 	var access bytes.Buffer
@@ -113,16 +112,10 @@ func postLogged(t *testing.T, w *Web, hook *logtest.Hook, tok, body string) (*ht
 	require.NotEmpty(t, access.String())
 	texts := []string{rec.Body.String(), access.String()}
 	for _, e := range hook.AllEntries() {
-		if src, ok := e.Data["source"].(string); ok && e.Message == "link insert refused" {
-			// The one place a host is logged, and only scheme://host: the
-			// rest of the line goes through the callers' needles.
-			u, err := url.Parse(src)
-			require.NoError(t, err)
-			assert.Equal(t, u.Scheme+"://"+u.Host, src, "the source of a refusal is scheme://host only")
-			rest := *e
-			rest.Data = maps.Clone(e.Data)
-			delete(rest.Data, "source")
-			e = &rest
+		if src, ok := e.Data["source"].(string); ok && e.Message == "link insert refused" && src != "ip" {
+			d, err := publicsuffix.EffectiveTLDPlusOne(src)
+			assert.NoError(t, err)
+			assert.Equal(t, d, src, "the source of a refusal is a registrable domain or ip")
 		}
 		s, err := e.String()
 		require.NoError(t, err)

@@ -285,7 +285,7 @@ func TestLinkOutcomes(t *testing.T) {
 			} else if assert.Len(t, refused, 1, "%s: refusal lines, want 1", c.name) {
 				assert.Equal(t, log.InfoLevel, refused[0].Level)
 				assert.Equal(t, log.Fields{"outcome": c.outcome, "kind": cmp.Or(c.kind, "torrent"), "door": "webtor.io",
-					"source": "https://example.org"}, refused[0].Data)
+					"source": "example.org"}, refused[0].Data)
 			}
 			require.Equal(t, c.status, rec.Code, rec.Body.String())
 			if c.status == 200 {
@@ -300,13 +300,22 @@ func TestLinkOutcomes(t *testing.T) {
 	}
 }
 
-// A refusal's log line names where the address leads, scheme and host, and
-// nothing a user typed after them.
+// A refusal's log line names the site the address leads to, its registrable
+// domain, and nothing else a user typed: no subdomain, port, path or query;
+// an IP address is just ip.
 func TestLinkSource(t *testing.T) {
 	for _, c := range []struct{ body, want string }{
-		{"https://U:P@Src.Example.org:8443/p/abc?k=v#f", "https://src.example.org:8443"},
-		{"  HTTPS://Example.org/t/1\n", "https://example.org"},
-		{"http://[::1]:80/x", "http://[::1]:80"},
+		{"https://U:P@Src.Example.org:8443/p/abc?k=v#f", "example.org"},
+		{"  HTTPS://Example.org/t/1\n", "example.org"},
+		{"https://a.b.Example.co.uk/x", "example.co.uk"}, // the public suffix is co.uk
+		{"https://www.example.org./x", "example.org"},    // a fully qualified name
+		{"http://[::1]:80/x", "ip"},
+		{"https://10.0.0.5:8443/x", "ip"},
+		{"http://[fe80::1%25en0]/x", "ip"},
+		{"https://127.1/x", "ip"},  // IPv4 to a browser: the last label is a number
+		{"https://10.0x1/x", "ip"}, // in hex too
+		{"https://co.uk/x", ""},    // a public suffix has no registrable domain
+		{"https://localhost:8080/x", ""},
 		{"link:a71016d62482a5939f139a2e6119b74b34ee2998", ""},
 		{"https://", ""},
 		{"ftp://example.org/x", ""},
@@ -439,8 +448,8 @@ func TestLinkPrivateTorrentPerCaller(t *testing.T) {
 }
 
 // The address is the user's: never in an answer, in logrus or in the access
-// log (which prints a request's errors), whatever comes back. Its host is
-// logged once, as source of the refusal line, and nowhere else.
+// log (which prints a request's errors), whatever comes back. Its registrable
+// domain is logged once, as source of the refusal line, and nothing more of it.
 func TestLinkNoAddressInAnswerOrLog(t *testing.T) {
 	const addr = "https://src.example.org/secret-path?k=v"
 	hook := test.NewGlobal()
@@ -469,7 +478,7 @@ func TestLinkNoAddressInAnswerOrLog(t *testing.T) {
 			_, w, _ := linkWeb(t, probing(c.rep, c.err), "webtor.io")
 			rec, texts := postLogged(t, w, hook, siteToken(t, c.tok, "", ""), c.body)
 			require.GreaterOrEqual(t, rec.Code, 400)
-			for _, s := range texts { // the refusal line without its source, checked below
+			for _, s := range texts { // the refusal line too, source and all
 				for _, needle := range []string{"secret-path", "k=v", "u:p", "src.example.org"} {
 					assert.NotContains(t, s, needle)
 				}
@@ -481,7 +490,7 @@ func TestLinkNoAddressInAnswerOrLog(t *testing.T) {
 				}
 			}
 			require.Len(t, refused, 1)
-			assert.Equal(t, "https://src.example.org", refused[0].Data["source"])
+			assert.Equal(t, "example.org", refused[0].Data["source"])
 			door := "webtor.io"
 			if c.tok != door {
 				door = "other"
