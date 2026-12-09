@@ -25,7 +25,10 @@ const (
 	vaultCopiesCapacity   = 10000
 )
 
-const vaultCopyCheckFailed = "vault copies: copy check failed, the export goes without ~v"
+const (
+	vaultCopyCheckFailed = "vault copies: copy check failed, the export goes without ~v"
+	vaultTildeInPath     = "vault copies: the file path has ~, the export goes without ~v"
+)
 
 // RegisterVaultCopiesFlags reads VAULT_URL only: VAULT_SERVICE_HOST and
 // VAULT_PORT come from service links into every pod of the namespace, and
@@ -61,6 +64,8 @@ func NewVaultCopies(c *cli.Context, cl *http.Client) (*VaultCopies, error) {
 	return newVaultCopies(strings.TrimSuffix(raw, "/"), cl), nil
 }
 
+// validVaultURL looks for "#" in raw: url.Parse leaves Fragment "" for an
+// empty one ("http://vault#"), and the base would carry it into every check.
 func validVaultURL(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil &&
@@ -70,7 +75,7 @@ func validVaultURL(raw string) bool {
 		(u.Path == "" || u.Path == "/") &&
 		u.RawQuery == "" &&
 		!u.ForceQuery &&
-		u.Fragment == ""
+		!strings.Contains(raw, "#")
 }
 
 // newVaultCopies shares cl's transport but not its redirect policy: a 3xx is

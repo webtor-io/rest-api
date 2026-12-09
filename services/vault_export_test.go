@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,6 +110,51 @@ func TestVaultModInExportURL(t *testing.T) {
 			case ExportTypeTorrentStat:
 				assert.Equal(t, "true", u.Query().Get("stats"))
 			}
+		})
+	}
+}
+
+// thp's URL parser carries the extra of a "~x:y" segment that is no mod into
+// the next mod it knows (torrent-http-proxy services/url_parser.go,
+// extractMod), so ~v after such a name answers 400 to every export of the
+// file. A link file whose path has "~" is read from the source, as before E3;
+// each skip of a stored copy logs one line without the path.
+func TestVaultModTildeInPath(t *testing.T) {
+	L := "/link/" + linkTestID
+	tilde := "Show ~ Part:1 (2020).mp4"
+	named := &ListItem{Name: tilde, PathStr: "/" + tilde, Path: []string{tilde}, Type: ListTypeFile, Ext: "mp4", MediaFormat: Video}
+	inDir := &ListItem{Name: "b.mp4", PathStr: "/S~1:2/b.mp4", Path: []string{"S~1:2", "b.mp4"}, Type: ListTypeFile, Ext: "mp4", MediaFormat: Video}
+	for _, c := range []struct {
+		name      string
+		id        string
+		item      *ListItem
+		code      int
+		wantPath  string
+		wantSkips int
+	}{
+		{"link, ~ in name, copy", linkTestID, named, 200, L + "/" + tilde, 1},
+		{"link, ~ in directory, copy", linkTestID, inDir, 200, L + "/S~1:2/b.mp4", 1},
+		{"link, ~ in name, no copy", linkTestID, named, 404, L + "/" + tilde, 0},
+		{"link, plain name, copy", linkTestID, vaultMP4, 200, L + "/b.mp4~v/b.mp4", 0},
+		{"torrent, ~ in name", torrentID, named, 200, "/" + torrentID + "/" + tilde, 0},
+		{"upload, ~ in name", vaultTestUploadID, named, 200, "/" + vaultTestUploadID + "/" + tilde, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ub, _, _ := vaultExportBuilder(t, c.code, "free")
+			hook := test.NewGlobal()
+			u, err := ub.Build(&Resource{ID: c.id, Name: c.item.Name}, c.item, stubParamGetter{}, ExportTypeDownload)
+			require.NoError(t, err)
+			require.NotNil(t, u)
+			assert.Equal(t, c.wantPath, u.Path)
+			skips := 0
+			for _, e := range hook.AllEntries() {
+				assert.NotContains(t, e.Message+" "+fmt.Sprint(e.Data), "~1", "the line carries no path")
+				assert.NotContains(t, e.Message+" "+fmt.Sprint(e.Data), "Part", "the line carries no path")
+				if e.Message == vaultTildeSkips {
+					skips++
+				}
+			}
+			assert.Equal(t, c.wantSkips, skips)
 		})
 	}
 }

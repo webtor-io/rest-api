@@ -22,6 +22,7 @@ const (
 	vaultLineOn     = "vault copies: on, ~v for links with a stored copy"
 	vaultLineOff    = "vault copies: off, VAULT_URL is not set"
 	vaultCheckFails = "vault copies: copy check failed, the export goes without ~v"
+	vaultTildeSkips = "vault copies: the file path has ~, the export goes without ~v"
 )
 
 // vaultCopiesFromEnv runs NewVaultCopies (http.DefaultClient) with, of the
@@ -130,6 +131,8 @@ func TestVaultCopiesStartup(t *testing.T) {
 		{"bad query", "http://vault?x=1"},
 		{"bad empty query", "http://vault?"},
 		{"bad fragment", "http://vault#f"},
+		{"bad empty fragment", "http://vault#"},
+		{"bad slash empty fragment", "http://vault/#"},
 		{"bad userinfo", "http://u:p@vault"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

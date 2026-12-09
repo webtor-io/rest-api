@@ -11,6 +11,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/pkg/errors"
+	log "github.com/sirupsen/logrus"
 	"github.com/webtor-io/torrent-store/links"
 
 	"github.com/urfave/cli"
@@ -283,7 +284,14 @@ func (s *BaseURLBuilder) BuildBaseURL(i *MyURL) (u *MyURL, err error) {
 	// parse adds nothing: VAULT_URL must never fail an export.
 	if s.vc != nil && links.Is(s.r.ID) && s.i.Type == ListTypeFile {
 		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID) {
-			u.Path += ServiceSeparator + string(ServiceTypeVault) + "/" + s.GetLastName()
+			if strings.Contains(s.i.PathStr, ServiceSeparator) {
+				// thp's URL parser carries a "~x:y" segment's extra into the
+				// next mod it knows, and ~v would answer 400: such a file is
+				// read from the source, as before E3. No path in the line.
+				log.WithField("id", s.r.ID).Info(vaultTildeInPath)
+			} else {
+				u.Path += ServiceSeparator + string(ServiceTypeVault) + "/" + s.GetLastName()
+			}
 		}
 	}
 	return
