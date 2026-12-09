@@ -36,6 +36,7 @@ func configureServe(c *cli.Command) {
 	c.Flags = s.RegisterNodesStatFlags(c.Flags)
 	c.Flags = s.RegisterVideoInfoServiceFlags(c.Flags)
 	c.Flags = s.RegisterCacheMapFlags(c.Flags)
+	c.Flags = s.RegisterVaultCopiesFlags(c.Flags)
 }
 
 func serve(c *cli.Context) error {
@@ -90,6 +91,12 @@ func serve(c *cli.Context) error {
 	// Setting CacheMap
 	cm := s.NewCacheMap(c, httpCl)
 
+	// Setting VaultCopies (nil: VAULT_URL is not set, no ~v)
+	vc, err := s.NewVaultCopies(c, httpCl)
+	if err != nil {
+		return err
+	}
+
 	// Setting Magnet2Torrent
 	m2t := s.NewMagnet2Torrent(c)
 	defer m2t.Close()
@@ -124,7 +131,7 @@ func serve(c *cli.Context) error {
 	sd := s.NewSubdomains(ns)
 
 	// Setting URLBuilder
-	ub := s.NewURLBuilder(c, sd, cm)
+	ub := s.NewURLBuilder(c, sd, cm, vc)
 
 	var exporters []s.Exporter
 
@@ -177,7 +184,7 @@ func serve(c *cli.Context) error {
 	serve := cs.NewServe(services...)
 
 	// And SERVE!
-	err := serve.Serve()
+	err = serve.Serve()
 	if err != nil {
 		log.WithError(err).Error("got server error")
 	}

@@ -42,12 +42,14 @@ type URLBuilder struct {
 	useSubdomains     bool
 	subdomainsK8SPool string
 	pathPrefix        string
+	vc                *VaultCopies
 }
 
-func NewURLBuilder(c *cli.Context, sd *Subdomains, cm *CacheMap) *URLBuilder {
+func NewURLBuilder(c *cli.Context, sd *Subdomains, cm *CacheMap, vc *VaultCopies) *URLBuilder {
 	return &URLBuilder{
 		sd:                sd,
 		cm:                cm,
+		vc:                vc,
 		domain:            c.String(exportDomainFlag),
 		apiKey:            c.String(exportApiKeyFlag),
 		apiSecret:         c.String(exportApiSecretFlag),
@@ -72,6 +74,12 @@ func (s *URLBuilder) Build(r *Resource, i *ListItem, g ParamGetter, et ExportTyp
 		useSubdomains:     s.useSubdomains,
 		subdomainsK8SPool: s.subdomainsK8SPool,
 		pathPrefix:        s.pathPrefix,
+		vc:                s.vc,
+	}
+	if et == ExportTypeTorrentStat {
+		// ?stats=true is a question to link-seeder; the mod would hand it
+		// back as a 302 to the source (M8).
+		bubc.vc = nil
 	}
 	switch et {
 	case ExportTypeDownload:
@@ -118,6 +126,7 @@ type BaseURLBuilder struct {
 	subdomainsK8SPool string
 	useSubdomains     bool
 	pathPrefix        string
+	vc                *VaultCopies
 }
 
 type DownloadURLBuilder struct {
@@ -148,7 +157,12 @@ const (
 	ServiceTypeVOD       ServiceType = "vod"
 	ServiceTypeSRT2VTT   ServiceType = "vtt"
 	ServiceTypeVideoInfo ServiceType = "vi"
+	ServiceTypeVault     ServiceType = "v"
 )
+
+// roleVault is the role Vault's worker signs its tokens with: its reads are
+// the ones that fill the copy, never the copy itself.
+const roleVault = "vault"
 
 const ServiceSeparator = "~"
 
@@ -261,6 +275,17 @@ func (s *BaseURLBuilder) BuildBaseURL(i *MyURL) (u *MyURL, err error) {
 		return nil, err
 	}
 	u.cached = cached
+	// url-import E3: a link file whose copy Vault holds is read through thp's
+	// ~v mod (Vault decides: the copy, or the source). Added after the ?done
+	// probe, so the probe and its CacheMap key stay without the mod; the
+	// builders' mods (~vod, ~hls, ~vi, ~vtt) follow it. The name after ~v/ is
+	// thp's Content-Disposition name on ?download. A token that does not
+	// parse adds nothing: VAULT_URL must never fail an export.
+	if s.vc != nil && links.Is(s.r.ID) && s.i.Type == ListTypeFile {
+		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID) {
+			u.Path += ServiceSeparator + string(ServiceTypeVault) + "/" + s.GetLastName()
+		}
+	}
 	return
 }
 
