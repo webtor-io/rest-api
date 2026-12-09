@@ -209,3 +209,135 @@ func TestVaultModWithoutToken(t *testing.T) {
 	assert.Equal(t, "/link/"+linkTestID+"/b.mp4", u.Path)
 	assert.Empty(t, calls())
 }
+
+var vaultDirMKV = &ListItem{Name: "b.mkv", PathStr: "/dir/b.mkv", Path: []string{"dir", "b.mkv"}, Type: ListTypeFile, Ext: "mkv", MediaFormat: Video}
+
+// vaultTorrentBuilder is vaultExportBuilder under VAULT_TORRENTS.
+func vaultTorrentBuilder(t *testing.T, code int, role string) (ub *URLBuilder, vaultCalls func() int, probePaths func() []string) {
+	t.Helper()
+	ub, vaultCalls, probePaths = vaultExportBuilder(t, code, role)
+	if ub.vc != nil {
+		ub.vc.torrents = true
+	}
+	return ub, vaultCalls, probePaths
+}
+
+// Under VAULT_TORRENTS a torrent file Vault holds whole gets ~v/<name> as a
+// link's does; uploads, an upper-case id, role vault and ?stats do not, and
+// Vault is not asked for them.
+func TestVaultModTorrentExportURL(t *testing.T) {
+	T := "/" + torrentID
+	vod := fmt.Sprintf("%x", sha1.Sum([]byte(torrentID)))
+	upper := strings.ToUpper(torrentID)
+	for _, c := range []struct {
+		name      string
+		id        string
+		item      *ListItem
+		et        ExportType
+		code      int
+		role      string
+		wantPath  string
+		wantCalls int
+	}{
+		{"download", torrentID, vaultMP4, ExportTypeDownload, 200, "free", T + "/b.mp4~v/b.mp4", 1},
+		{"in a directory", torrentID, vaultDirMKV, ExportTypeDownload, 200, "free", T + "/dir/b.mkv~v/b.mkv", 1},
+		{"stream vod", torrentID, vaultMP4, ExportTypeStream, 200, "free", T + "/b.mp4~v/b.mp4~vod/hls/" + vod + "/index.m3u8", 1},
+		{"stream hls", torrentID, vaultDirMKV, ExportTypeStream, 200, "free", T + "/dir/b.mkv~v/b.mkv~hls/index.m3u8", 1},
+		{"media probe", torrentID, vaultDirMKV, ExportTypeMediaProbe, 200, "free", T + "/dir/b.mkv~v/b.mkv~hls/index.json", 1},
+		{"subtitles", torrentID, vaultMP4, ExportTypeSubtitles, 200, "free", T + "/b.mp4~v/b.mp4~vi/subtitles.json", 1},
+		{"srt", torrentID, vaultSRT, ExportTypeStream, 200, "free", T + "/x.srt~v/x.srt~vtt/x.vtt", 1},
+		{"torrent stat", torrentID, vaultMP4, ExportTypeTorrentStat, 200, "free", T + "/b.mp4", 0},
+		{"no copy", torrentID, vaultMP4, ExportTypeDownload, 404, "free", T + "/b.mp4", 1},
+		{"vault fails", torrentID, vaultMP4, ExportTypeDownload, 500, "free", T + "/b.mp4", 1},
+		{"role vault", torrentID, vaultMP4, ExportTypeDownload, 200, "vault", T + "/b.mp4", 0},
+		{"upload kind 0", "9c5db5752b7c0123456789abcdef0123456789ab", vaultMP4, ExportTypeDownload, 200, "free", "/9c5db5752b7c0123456789abcdef0123456789ab/b.mp4", 0},
+		{"upload kind 1", "9c5db5752b7c1123456789abcdef0123456789ab", vaultMP4, ExportTypeDownload, 200, "free", "/9c5db5752b7c1123456789abcdef0123456789ab/b.mp4", 0},
+		{"upload kind f", "9c5db5752b7cf123456789abcdef0123456789ab", vaultMP4, ExportTypeDownload, 200, "free", "/9c5db5752b7cf123456789abcdef0123456789ab/b.mp4", 0},
+		{"upper-case torrent", upper, vaultMP4, ExportTypeDownload, 200, "free", "/" + upper + "/b.mp4", 0},
+		{"link", linkTestID, vaultMP4, ExportTypeDownload, 200, "free", "/link/" + linkTestID + "/b.mp4~v/b.mp4", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ub, vaultCalls, probePaths := vaultTorrentBuilder(t, c.code, c.role)
+			u, err := ub.Build(&Resource{ID: c.id, Name: c.item.Name}, c.item, stubParamGetter{}, c.et)
+			require.NoError(t, err)
+			require.NotNil(t, u)
+			assert.Equal(t, c.wantPath, u.Path)
+			assert.Equal(t, c.wantCalls, vaultCalls())
+			for _, p := range probePaths() {
+				assert.NotContains(t, p, "~v", "the ?done probe and its CacheMap key go without the mod")
+			}
+			switch c.et {
+			case ExportTypeDownload:
+				assert.Equal(t, "true", u.Query().Get("download"))
+			case ExportTypeTorrentStat:
+				assert.Equal(t, "true", u.Query().Get("stats"))
+			}
+		})
+	}
+}
+
+// VAULT_TORRENTS off: every torrent export is byte for byte the one built
+// without VAULT_URL, and Vault is not asked (joint 6, the condition of P3-2).
+func TestVaultTorrentsOffByteForByte(t *testing.T) {
+	dir := &ListItem{Name: "dir", PathStr: "/dir", Path: []string{"dir"}, Type: ListTypeDirectory}
+	for _, c := range []struct {
+		name string
+		item *ListItem
+		et   ExportType
+	}{
+		{"download", vaultMP4, ExportTypeDownload},
+		{"in a directory", vaultDirMKV, ExportTypeDownload},
+		{"stream vod", vaultMP4, ExportTypeStream},
+		{"stream hls", vaultDirMKV, ExportTypeStream},
+		{"media probe", vaultDirMKV, ExportTypeMediaProbe},
+		{"subtitles", vaultMP4, ExportTypeSubtitles},
+		{"srt", vaultSRT, ExportTypeStream},
+		{"torrent stat", vaultMP4, ExportTypeTorrentStat},
+		{"archive", dir, ExportTypeDownload},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ub, vaultCalls, _ := vaultExportBuilder(t, 200, "free")
+			plain := *ub
+			plain.vc = nil
+			r := &Resource{ID: torrentID, Name: c.item.Name}
+			want, err := plain.Build(r, c.item, stubParamGetter{}, c.et)
+			require.NoError(t, err)
+			got, err := ub.Build(r, c.item, stubParamGetter{}, c.et)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, want.String(), got.String())
+			assert.Equal(t, want.BuildExportMeta(), got.BuildExportMeta())
+			assert.Equal(t, 0, vaultCalls())
+		})
+	}
+}
+
+// A torrent directory is an archive: no ~v under VAULT_TORRENTS, Vault not asked.
+func TestVaultModTorrentDirectory(t *testing.T) {
+	ub, vaultCalls, _ := vaultTorrentBuilder(t, 200, "free")
+	dir := &ListItem{Name: "dir", PathStr: "/dir", Path: []string{"dir"}, Type: ListTypeDirectory}
+	u, err := ub.Build(&Resource{ID: torrentID, Name: "dir"}, dir, stubParamGetter{}, ExportTypeDownload)
+	require.NoError(t, err)
+	assert.Equal(t, "/"+torrentID+"/dir~arch/dir.zip", u.Path)
+	assert.Equal(t, 0, vaultCalls())
+}
+
+// A torrent file whose path has "~" is read from the seeder, as before P3: ~v
+// after it would answer 400 at thp. One line, without the path.
+func TestVaultModTorrentTilde(t *testing.T) {
+	ub, _, _ := vaultTorrentBuilder(t, 200, "free")
+	tilde := "Show ~ Part:1 (2020).mp4"
+	item := &ListItem{Name: tilde, PathStr: "/S~1:2/" + tilde, Path: []string{"S~1:2", tilde}, Type: ListTypeFile, Ext: "mp4", MediaFormat: Video}
+	hook := test.NewGlobal()
+	u, err := ub.Build(&Resource{ID: torrentID, Name: "Show"}, item, stubParamGetter{}, ExportTypeDownload)
+	require.NoError(t, err)
+	assert.Equal(t, "/"+torrentID+"/S~1:2/"+tilde, u.Path)
+	skips := 0
+	for _, e := range hook.AllEntries() {
+		assert.NotContains(t, e.Message+" "+fmt.Sprint(e.Data), "Part", "the line carries no path")
+		if e.Message == vaultTildeSkips {
+			skips++
+		}
+	}
+	assert.Equal(t, 1, skips)
+}
