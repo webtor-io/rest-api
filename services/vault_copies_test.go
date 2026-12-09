@@ -19,19 +19,21 @@ import (
 )
 
 const (
-	vaultLineOn     = "vault copies: on, ~v for links with a stored copy"
+	vaultLineOn     = "vault copies: on, ~v for links with a stored copy; torrents off, VAULT_TORRENTS is not set"
+	vaultLineOnTor  = "vault copies: on, ~v for links and torrents with a stored copy"
 	vaultLineOff    = "vault copies: off, VAULT_URL is not set"
 	vaultCheckFails = "vault copies: copy check failed, the export goes without ~v"
 	vaultTildeSkips = "vault copies: the file path has ~, the export goes without ~v"
 )
 
 // vaultCopiesFromEnv runs NewVaultCopies (http.DefaultClient) with, of the
-// Vault variables, only env set: VAULT_URL, VAULT_SERVICE_HOST,
+// Vault variables, only env set: VAULT_URL, VAULT_TORRENTS, VAULT_SERVICE_HOST,
 // VAULT_SERVICE_PORT and VAULT_PORT are unset first (a developer shell may
-// carry VAULT_URL). lines are the logged messages starting "vault copies:".
+// carry VAULT_URL or VAULT_TORRENTS). lines are the logged messages starting
+// "vault copies:".
 func vaultCopiesFromEnv(t *testing.T, env map[string]string) (vc *VaultCopies, lines []string, err error) {
 	t.Helper()
-	for _, k := range []string{"VAULT_URL", "VAULT_SERVICE_HOST", "VAULT_SERVICE_PORT", "VAULT_PORT"} {
+	for _, k := range []string{"VAULT_URL", "VAULT_TORRENTS", "VAULT_SERVICE_HOST", "VAULT_SERVICE_PORT", "VAULT_PORT"} {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
 	}
@@ -98,15 +100,19 @@ func vaultCheckWarns(t *testing.T, hook *test.Hook) int {
 
 func TestVaultCopiesStartup(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		env  map[string]string
-		base string // "": vc is nil
+		name     string
+		env      map[string]string
+		base     string // "": vc is nil
+		torrents bool
 	}{
-		{"unset", nil, ""},
-		{"service links only", map[string]string{"VAULT_SERVICE_HOST": "10.0.0.5", "VAULT_SERVICE_PORT": "80", "VAULT_PORT": "tcp://10.0.0.5:80"}, ""},
-		{"on", map[string]string{"VAULT_URL": "http://vault"}, "http://vault"},
-		{"trailing slash", map[string]string{"VAULT_URL": "http://vault/"}, "http://vault"},
-		{"https with port", map[string]string{"VAULT_URL": "https://vault.example.lan:8443"}, "https://vault.example.lan:8443"},
+		{"unset", nil, "", false},
+		{"service links only", map[string]string{"VAULT_SERVICE_HOST": "10.0.0.5", "VAULT_SERVICE_PORT": "80", "VAULT_PORT": "tcp://10.0.0.5:80"}, "", false},
+		{"torrents without url", map[string]string{"VAULT_TORRENTS": "true"}, "", false}, // RF 2
+		{"on", map[string]string{"VAULT_URL": "http://vault"}, "http://vault", false},
+		{"torrents on", map[string]string{"VAULT_URL": "http://vault", "VAULT_TORRENTS": "true"}, "http://vault", true},
+		{"torrents false", map[string]string{"VAULT_URL": "http://vault", "VAULT_TORRENTS": "false"}, "http://vault", false},
+		{"trailing slash", map[string]string{"VAULT_URL": "http://vault/"}, "http://vault", false},
+		{"https with port", map[string]string{"VAULT_URL": "https://vault.example.lan:8443"}, "https://vault.example.lan:8443", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			vc, lines, err := vaultCopiesFromEnv(t, c.env)
@@ -118,7 +124,12 @@ func TestVaultCopiesStartup(t *testing.T) {
 			}
 			require.NotNil(t, vc)
 			assert.Equal(t, c.base, vc.base)
-			assert.Equal(t, []string{vaultLineOn}, lines)
+			assert.Equal(t, c.torrents, vc.torrents)
+			want := vaultLineOn
+			if c.torrents {
+				want = vaultLineOnTor
+			}
+			assert.Equal(t, []string{want}, lines)
 		})
 	}
 	for _, c := range []struct{ name, value string }{
@@ -232,4 +243,29 @@ func TestVaultCopiesDeadVault(t *testing.T) {
 	assert.False(t, newVaultCopies(base, http.DefaultClient).Stored(linkTestID))
 	assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
 	assert.Equal(t, 1, vaultCheckWarns(t, hook))
+}
+
+// modClassVectors is word for word the table of Vault's modClass test (url-import
+// P3, contract §2.5, joint 1): an id rest-api gives ~v and the mod calls "other"
+// would answer 404 to the viewer. Change both or neither.
+var modClassVectors = []struct{ id, class string }{
+	{"a71016d624820123456789abcdef0123456789ab", "link"},
+	{"A71016D624820123456789ABCDEF0123456789AB", "other"},
+	{"9c5db5752b7c0123456789abcdef0123456789ab", "other"}, // upload, kind 0
+	{"9c5db5752b7c1123456789abcdef0123456789ab", "other"}, // upload, kind 1
+	{"9c5db5752b7cf123456789abcdef0123456789ab", "other"}, // upload, kind f
+	{"08ada5a7a6183aae1e09d831df6748d566095a10", "torrent"},
+	{"08ADA5A7A6183AAE1E09D831DF6748D566095A10", "other"},
+	{"08ada5a7a6183aae1e09d831df6748d566095a1", "other"}, // 39 characters
+	{"v", "other"},
+}
+
+// For is the mod's class: links always, torrents only under VAULT_TORRENTS,
+// everything the mod calls "other" never.
+func TestVaultCopiesFor(t *testing.T) {
+	on, off := &VaultCopies{torrents: true}, &VaultCopies{}
+	for _, c := range modClassVectors {
+		assert.Equal(t, c.class != "other", on.For(c.id), "VAULT_TORRENTS on: %s (%s)", c.id, c.class)
+		assert.Equal(t, c.class == "link", off.For(c.id), "VAULT_TORRENTS off: %s (%s)", c.id, c.class)
+	}
 }

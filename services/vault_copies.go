@@ -11,9 +11,14 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
 	"github.com/webtor-io/lazymap"
+	"github.com/webtor-io/rest-api/services/uploads"
+	"github.com/webtor-io/torrent-store/links"
 )
 
-const vaultURLFlag = "vault-url"
+const (
+	vaultURLFlag      = "vault-url"
+	vaultTorrentsFlag = "vault-torrents"
+)
 
 // copyCheckMethod names the copy check in the upstream metrics.
 const copyCheckMethod = "CopyCheck"
@@ -32,25 +37,32 @@ const (
 
 // RegisterVaultCopiesFlags reads VAULT_URL only: VAULT_SERVICE_HOST and
 // VAULT_PORT come from service links into every pod of the namespace, and
-// would turn copies on where nobody asked for them.
+// would turn copies on where nobody asked for them. Nor VAULT_MOD_*, which
+// Service vault-mod puts there: hence VAULT_TORRENTS.
 func RegisterVaultCopiesFlags(f []cli.Flag) []cli.Flag {
 	return append(f, cli.StringFlag{
 		Name:   vaultURLFlag,
 		Usage:  "Vault address, http(s)://host[:port]; empty: link exports go without ~v",
 		EnvVar: "VAULT_URL",
+	}, cli.BoolFlag{
+		Name:   vaultTorrentsFlag,
+		Usage:  "torrents Vault holds whole get ~v too; only where Vault's mod decides torrents (url-import P3)",
+		EnvVar: "VAULT_TORRENTS",
 	})
 }
 
-// VaultCopies answers whether Vault keeps a copy of a link resource: its
+// VaultCopies answers whether Vault keeps a copy of a resource: its
 // /webseed/<id>/ root answers 200 only to a stored one.
 type VaultCopies struct {
-	base string // VAULT_URL without the trailing "/"
-	cl   *http.Client
-	m    *lazymap.LazyMap[bool]
+	base     string // VAULT_URL without the trailing "/"
+	torrents bool   // VAULT_TORRENTS: torrents get ~v as well as links
+	cl       *http.Client
+	m        *lazymap.LazyMap[bool]
 }
 
-// NewVaultCopies is nil without VAULT_URL. A VAULT_URL that is not
-// http(s)://host[:port] is an error; the error does not repeat the value.
+// NewVaultCopies is nil without VAULT_URL, whatever VAULT_TORRENTS says:
+// "" is the rollback of E3, and it must not fail the start. A VAULT_URL that
+// is not http(s)://host[:port] is an error; the error does not repeat the value.
 func NewVaultCopies(c *cli.Context, cl *http.Client) (*VaultCopies, error) {
 	raw := c.String(vaultURLFlag)
 	if raw == "" {
@@ -60,8 +72,21 @@ func NewVaultCopies(c *cli.Context, cl *http.Client) (*VaultCopies, error) {
 	if !validVaultURL(raw) {
 		return nil, errors.New("vault copies: VAULT_URL must be http(s)://host[:port]")
 	}
-	log.Info("vault copies: on, ~v for links with a stored copy")
-	return newVaultCopies(strings.TrimSuffix(raw, "/"), cl), nil
+	vc := newVaultCopies(strings.TrimSuffix(raw, "/"), cl)
+	vc.torrents = c.Bool(vaultTorrentsFlag)
+	if vc.torrents {
+		log.Info("vault copies: on, ~v for links and torrents with a stored copy")
+	} else {
+		log.Info("vault copies: on, ~v for links with a stored copy; torrents off, VAULT_TORRENTS is not set")
+	}
+	return vc, nil
+}
+
+// For: a link, or with VAULT_TORRENTS a torrent; never an upload. The torrent
+// test is Vault's modClass, so both sides agree on every id (the same vectors
+// in both repositories).
+func (s *VaultCopies) For(id string) bool {
+	return links.Is(id) || s.torrents && len(id) == 40 && strings.Trim(id, "0123456789abcdef") == "" && !uploads.HomeHosted(id)
 }
 
 // validVaultURL looks for "#" in raw: url.Parse leaves Fragment "" for an
