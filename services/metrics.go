@@ -130,7 +130,9 @@ var (
 	// caller's domain claim matched, other when none did; repeat is first,
 	// self, other or unknown (no Redis, an empty EXPORT_API_SECRET, or a
 	// Redis error or timeout) for created, existing and existing_mismatch, ""
-	// for the rest. Series are created at 0 by newLinks.
+	// for the rest. Series are created at 0 by newLinks. Every refused insert
+	// also logs one Info line, "link insert refused": outcome, kind, door and
+	// source (the address's registrable domain or ip, nothing more).
 	linkInsertTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: metricsNamespace,
 		Subsystem: "link",

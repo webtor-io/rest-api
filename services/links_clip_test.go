@@ -874,7 +874,8 @@ func TestClipNewVersionRefusals(t *testing.T) {
 	})
 }
 
-// The post's address is the user's: never in an answer, and its host never in a log.
+// The post's address is the user's: never in an answer, and its host in a log
+// only as the refusal line's source.
 func TestClipNoAddressInAnswerOrLog(t *testing.T) {
 	const addr = "https://video.example.org/p/secret-key?s=secret-query"
 	hook := logtest.NewGlobal()
