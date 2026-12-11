@@ -276,14 +276,15 @@ func (s *BaseURLBuilder) BuildBaseURL(i *MyURL) (u *MyURL, err error) {
 		return nil, err
 	}
 	u.cached = cached
-	// url-import E3: a link file whose copy Vault holds is read through thp's
-	// ~v mod (Vault decides: the copy, or the source). Added after the ?done
-	// probe, so the probe and its CacheMap key stay without the mod; the
-	// builders' mods (~vod, ~hls, ~vi, ~vtt) follow it. The name after ~v/ is
-	// thp's Content-Disposition name on ?download. A token that does not
-	// parse adds nothing: VAULT_URL must never fail an export.
-	if s.vc != nil && links.Is(s.r.ID) && s.i.Type == ListTypeFile {
-		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID) {
+	// url-import E3, P3: a link file, or under VAULT_TORRENTS a torrent file,
+	// whose copy Vault holds is read through thp's ~v mod (Vault decides: the
+	// copy, or the source). Added after the ?done probe, so the probe and its
+	// CacheMap key stay without the mod; the builders' mods (~vod, ~hls, ~vi,
+	// ~vtt) follow it. The name after ~v/ is thp's Content-Disposition name on
+	// ?download. A token that does not parse adds nothing: VAULT_URL must never
+	// fail an export.
+	if s.vc != nil && s.vc.For(s.r.ID) && s.i.Type == ListTypeFile {
+		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID, s.i.PathStr) {
 			if strings.Contains(s.i.PathStr, ServiceSeparator) {
 				// thp's URL parser carries a "~x:y" segment's extra into the
 				// next mod it knows, and ~v would answer 400: such a file is
