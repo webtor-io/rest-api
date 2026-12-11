@@ -1,0 +1,235 @@
+package services
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli"
+)
+
+const (
+	vaultLineOn     = "vault copies: on, ~v for links with a stored copy"
+	vaultLineOff    = "vault copies: off, VAULT_URL is not set"
+	vaultCheckFails = "vault copies: copy check failed, the export goes without ~v"
+	vaultTildeSkips = "vault copies: the file path has ~, the export goes without ~v"
+)
+
+// vaultCopiesFromEnv runs NewVaultCopies (http.DefaultClient) with, of the
+// Vault variables, only env set: VAULT_URL, VAULT_SERVICE_HOST,
+// VAULT_SERVICE_PORT and VAULT_PORT are unset first (a developer shell may
+// carry VAULT_URL). lines are the logged messages starting "vault copies:".
+func vaultCopiesFromEnv(t *testing.T, env map[string]string) (vc *VaultCopies, lines []string, err error) {
+	t.Helper()
+	for _, k := range []string{"VAULT_URL", "VAULT_SERVICE_HOST", "VAULT_SERVICE_PORT", "VAULT_PORT"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+	discardLog(t)
+	hook := test.NewGlobal()
+	app := cli.NewApp()
+	app.Flags = RegisterVaultCopiesFlags(nil)
+	app.Action = func(ctx *cli.Context) error {
+		vc, err = NewVaultCopies(ctx, http.DefaultClient)
+		return nil
+	}
+	require.NoError(t, app.Run([]string{"rest-api"}))
+	for _, e := range hook.AllEntries() {
+		if strings.HasPrefix(e.Message, "vault copies:") {
+			lines = append(lines, e.Message)
+		}
+	}
+	return vc, lines, err
+}
+
+// vaultStub answers every request with code (301: Location "/", and "/"
+// answers 200) and records method and path of each.
+func vaultStub(t *testing.T, code int) (srv *httptest.Server, calls func() []string) {
+	var mu sync.Mutex
+	var got []string
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case code == http.StatusMovedPermanently && r.URL.Path == "/":
+			w.WriteHeader(http.StatusOK)
+		case code == http.StatusMovedPermanently:
+			w.Header().Set("Location", "/")
+			w.WriteHeader(code)
+		default:
+			w.WriteHeader(code)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+}
+
+// vaultCheckWarns counts the copy-check warnings hook got and fails t if any
+// entry's message, fields or error carries the request path.
+func vaultCheckWarns(t *testing.T, hook *test.Hook) int {
+	t.Helper()
+	n := 0
+	for _, e := range hook.AllEntries() {
+		assert.NotContains(t, e.Message+" "+fmt.Sprint(e.Data), "/webseed")
+		if e.Level == log.WarnLevel && e.Message == vaultCheckFails {
+			n++
+		}
+	}
+	return n
+}
+
+func TestVaultCopiesStartup(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+		base string // "": vc is nil
+	}{
+		{"unset", nil, ""},
+		{"service links only", map[string]string{"VAULT_SERVICE_HOST": "10.0.0.5", "VAULT_SERVICE_PORT": "80", "VAULT_PORT": "tcp://10.0.0.5:80"}, ""},
+		{"on", map[string]string{"VAULT_URL": "http://vault"}, "http://vault"},
+		{"trailing slash", map[string]string{"VAULT_URL": "http://vault/"}, "http://vault"},
+		{"https with port", map[string]string{"VAULT_URL": "https://vault.example.lan:8443"}, "https://vault.example.lan:8443"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vc, lines, err := vaultCopiesFromEnv(t, c.env)
+			require.NoError(t, err)
+			if c.base == "" {
+				assert.Nil(t, vc)
+				assert.Equal(t, []string{vaultLineOff}, lines)
+				return
+			}
+			require.NotNil(t, vc)
+			assert.Equal(t, c.base, vc.base)
+			assert.Equal(t, []string{vaultLineOn}, lines)
+		})
+	}
+	for _, c := range []struct{ name, value string }{
+		{"bad no scheme", "vault"},
+		{"bad tcp", "tcp://10.0.0.5:80"},
+		{"bad ftp", "ftp://vault"},
+		{"bad no host", "http://"},
+		{"bad port only", "http://:80"},
+		{"bad path", "http://vault/api"},
+		{"bad query", "http://vault?x=1"},
+		{"bad empty query", "http://vault?"},
+		{"bad fragment", "http://vault#f"},
+		{"bad empty fragment", "http://vault#"},
+		{"bad slash empty fragment", "http://vault/#"},
+		{"bad userinfo", "http://u:p@vault"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			vc, lines, err := vaultCopiesFromEnv(t, map[string]string{"VAULT_URL": c.value})
+			assert.Nil(t, vc)
+			assert.Empty(t, lines)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "VAULT_URL")
+			assert.NotContains(t, err.Error(), "u:p")
+		})
+	}
+}
+
+func TestVaultCopiesStored(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		code    int
+		want    bool
+		outcome string
+		warn    bool
+	}{
+		{"stored", http.StatusOK, true, outcomeOK, false},
+		{"not stored", http.StatusNotFound, false, outcomeNotFound, false},
+		{"vault fails", http.StatusInternalServerError, false, outcomeError, true},
+		{"redirect", http.StatusMovedPermanently, false, outcomeError, true}, // RF 4
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			discardLog(t)
+			hook := test.NewGlobal()
+			srv, calls := vaultStub(t, c.code)
+			counter := upstreamRequestsTotal.WithLabelValues(upstreamVault, copyCheckMethod, c.outcome)
+			before := testutil.ToFloat64(counter)
+			vc := newVaultCopies(srv.URL, srv.Client())
+			assert.Equal(t, c.want, vc.Stored(linkTestID))
+			assert.Equal(t, c.want, vc.Stored(linkTestID))
+			assert.Equal(t, []string{"HEAD /webseed/" + linkTestID + "/"}, calls())
+			assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
+			warns := 0
+			if c.warn {
+				warns = 1
+			}
+			assert.Equal(t, warns, vaultCheckWarns(t, hook))
+		})
+	}
+}
+
+// RF 3: a trailing slash in VAULT_URL does not make the path //webseed.
+func TestVaultCopiesTrailingSlash(t *testing.T) {
+	srv, calls := vaultStub(t, http.StatusOK)
+	vc, _, err := vaultCopiesFromEnv(t, map[string]string{"VAULT_URL": srv.URL + "/"})
+	require.NoError(t, err)
+	require.NotNil(t, vc)
+	assert.True(t, vc.Stored(linkTestID))
+	assert.Equal(t, []string{"HEAD /webseed/" + linkTestID + "/"}, calls())
+}
+
+// A Vault that does not answer costs the export at most the check's 1 s.
+func TestVaultCopiesSilentVault(t *testing.T) {
+	discardLog(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	counter := upstreamRequestsTotal.WithLabelValues(upstreamVault, copyCheckMethod, outcomeTimeout)
+	before := testutil.ToFloat64(counter)
+	vc := newVaultCopies(srv.URL, srv.Client())
+	start := time.Now()
+	assert.False(t, vc.Stored(linkTestID))
+	assert.Less(t, time.Since(start), 1100*time.Millisecond)
+	assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
+}
+
+// A failed check is remembered for 5 s, not 30: Vault is asked again after it.
+func TestVaultCopiesErrorExpires(t *testing.T) {
+	discardLog(t)
+	srv, calls := vaultStub(t, http.StatusInternalServerError)
+	vc := newVaultCopies(srv.URL, srv.Client())
+	assert.False(t, vc.Stored(linkTestID))
+	assert.False(t, vc.Stored(linkTestID))
+	assert.Len(t, calls(), 1)
+	time.Sleep(vaultCopiesErrorTTL + 200*time.Millisecond)
+	assert.False(t, vc.Stored(linkTestID))
+	assert.Len(t, calls(), 2)
+}
+
+func TestVaultCopiesDeadVault(t *testing.T) {
+	discardLog(t)
+	hook := test.NewGlobal()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	base := srv.URL
+	srv.Close()
+	counter := upstreamRequestsTotal.WithLabelValues(upstreamVault, copyCheckMethod, outcomeError)
+	before := testutil.ToFloat64(counter)
+	assert.False(t, newVaultCopies(base, http.DefaultClient).Stored(linkTestID))
+	assert.EqualValues(t, 1, testutil.ToFloat64(counter)-before)
+	assert.Equal(t, 1, vaultCheckWarns(t, hook))
+}
