@@ -27,6 +27,7 @@ import (
 	lrp "github.com/webtor-io/link-resolver/proto"
 	m2tp "github.com/webtor-io/magnet2torrent/proto"
 	"github.com/webtor-io/torrent-store/links"
+	"golang.org/x/net/publicsuffix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -493,6 +494,11 @@ func (s *Web) postLink(g *gin.Context, body string, cl callerClaims) {
 	}
 	linkInsertTotal.WithLabelValues(note.kind, outcome, door, repeat).Inc()
 	if err != nil {
+		f := log.Fields{"outcome": outcome, "kind": note.kind, "door": door}
+		if src := linkSource(body); src != "" {
+			f["source"] = src
+		}
+		log.WithFields(f).Info("link insert refused")
 		g.Error(err)
 		return
 	}
@@ -686,6 +692,39 @@ func (s *Web) answerProbe(g *gin.Context, norm string, media bool, rep *m2tp.Pro
 		return nil, linkError(http.StatusUnprocessableEntity, codeLinkNone)
 	}
 	return s.storeParsed(g, r, b, cl)
+}
+
+// linkSource is the site body, an http(s) address, leads to for the log of a
+// refusal: the registrable domain of its host (eTLD+1 by the ICANN section of
+// the public suffix list, lower case), or "ip" for an IP address. A hosting
+// platform's suffix is the site: alice.github.io logs github.io. Subdomain,
+// port, userinfo, path, query and fragment are the user's and never logged;
+// "" for link:<ID>, another scheme, an address that does not parse, has no
+// host or no registrable domain (localhost, co.uk).
+func linkSource(body string) string {
+	u, err := url.Parse(strings.TrimSpace(body))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") { // Parse lowers the scheme
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	// A last label that starts with a digit makes the host IPv4 to a browser
+	// (127.1, 10.0x1); no top-level domain does.
+	last := host[strings.LastIndexByte(host, '.')+1:]
+	if _, err := netip.ParseAddr(host); err == nil || last != "" && last[0] >= '0' && last[0] <= '9' {
+		return "ip"
+	}
+	// A private suffix (r2.dev, duckdns.org, github.io) gives its tenant to
+	// eTLD+1, and the tenant is the user's: climb to an ICANN suffix or a
+	// single label, and keep the one label before it.
+	ps, icann := publicsuffix.PublicSuffix(host)
+	for !icann && strings.Contains(ps, ".") {
+		ps, icann = publicsuffix.PublicSuffix(ps[strings.IndexByte(ps, '.')+1:])
+	}
+	rest, ok := strings.CutSuffix(host, "."+ps)
+	if l := rest[strings.LastIndexByte(rest, '.')+1:]; ok && l != "" {
+		return l + "." + ps
+	}
+	return ""
 }
 
 // linkOutcome is the outcome label of restapi_link_insert_total for what postLink answers.

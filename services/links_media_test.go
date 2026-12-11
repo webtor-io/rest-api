@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/publicsuffix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -97,7 +98,8 @@ func assertNoPushLink(t *testing.T, ts *TorrentStoreClientMock) {
 
 // postLogged POSTs body with tok through w's routes and returns the answer
 // with the texts it left: the body, gin's access log (it prints a request's
-// errors) and every logrus entry hook got.
+// errors) and every logrus entry hook got. It checks the source of the
+// refusal line is a registrable domain or ip, nothing more.
 func postLogged(t *testing.T, w *Web, hook *logtest.Hook, tok, body string) (*httptest.ResponseRecorder, []string) {
 	t.Helper()
 	var access bytes.Buffer
@@ -110,6 +112,11 @@ func postLogged(t *testing.T, w *Web, hook *logtest.Hook, tok, body string) (*ht
 	require.NotEmpty(t, access.String())
 	texts := []string{rec.Body.String(), access.String()}
 	for _, e := range hook.AllEntries() {
+		if src, ok := e.Data["source"].(string); ok && e.Message == "link insert refused" && src != "ip" {
+			d, err := publicsuffix.EffectiveTLDPlusOne(src)
+			assert.NoError(t, err)
+			assert.Equal(t, d, src, "the source of a refusal is a registrable domain or ip")
+		}
 		s, err := e.String()
 		require.NoError(t, err)
 		texts = append(texts, s)
@@ -450,8 +457,8 @@ func TestLinkOwnHostsFromEnv(t *testing.T) {
 	}))
 }
 
-// The address is the user's: never in an answer or a log, and its host never
-// in a log, whatever the store answers. The gRPC errors carry the address to
+// The address is the user's: never in an answer or a log, and its host in a
+// log only as the refusal line's source, whatever the store answers. The gRPC errors carry the address to
 // prove only their code is logged.
 func TestLinkMediaNoAddressInAnswerOrLog(t *testing.T) {
 	const addr = "https://files.example.org/secret-dir/b.mp4?k=v"
