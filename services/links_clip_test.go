@@ -319,11 +319,15 @@ func TestClipOutcomes(t *testing.T) {
 	for _, c := range []string{"broken", "brand-new"} {
 		rows = append(rows, row{name: c, rep: refusedClip(c), status: 422, body: brokenJSON, outcome: "link_clip_broken"})
 	}
-	for _, c := range []string{"norange", "signed", "local"} {
+	for _, c := range []string{"norange", "local"} {
 		code := "link_" + c
 		rows = append(rows, row{name: c, rep: refusedClip(c), status: 422, outcome: code,
 			body: `{"error":"` + linkTexts[code] + `","code":"` + code + `"}`})
 	}
+	// links.Normalize refused a signed address before Resolve: the resolver's
+	// signed is the rule's secret pattern, a private channel or group.
+	rows = append(rows, row{name: "signed", rep: refusedClip("signed"), status: 422, outcome: "link_clip_private",
+		body: `{"error":"this post is in a private channel or group: only its members can see it","code":"link_clip_private"}`})
 	for _, c := range []string{"network", "timeout"} {
 		rows = append(rows, row{name: c, rep: refusedClip(c), status: 422, body: timeoutJSON, outcome: "link_timeout"})
 	}
@@ -464,6 +468,61 @@ func TestClipUnsupportedGoesToProbe(t *testing.T) {
 	})
 }
 
+// What Probe answers on a post Resolve found no clip in: none is the post's
+// own refusal, counted as a clip; every other answer is the page's, as before.
+func TestClipUnsupportedProbeAnswers(t *testing.T) {
+	const noneJSON = `{"error":"no magnet or .torrent file on this page","code":"link_none"}`
+	for _, c := range []struct {
+		name          string
+		rep           *m2tp.ProbeReply
+		clips         bool // the caller's door opens clips
+		status        int
+		body          string // JSONEq for a refusal; a substring for 200
+		kind, outcome string
+	}{
+		{name: "none", rep: refusalReply("none"), clips: true, status: 422, kind: "clip", outcome: "link_clip_none",
+			body: `{"error":"no video in this post can be opened from the site: it has none, the link leads to a channel or profile ` +
+				`rather than a post, or the site shows its video only in its app","code":"link_clip_none"}`},
+		{name: "torrent", rep: &m2tp.ProbeReply{Result: &m2tp.ProbeReply_Torrent{Torrent: loadSintel(t)}}, clips: true,
+			status: 200, body: `"id":"` + torrentID + `"`, kind: "torrent", outcome: "ok"},
+		{name: "protected", rep: refusalReply("protected"), clips: true, status: 422, kind: "torrent", outcome: "link_protected",
+			body: `{"error":"the site is behind a bot check: copy the magnet from it","code":"link_protected"}`},
+		// Not Probe's none: a torrent it found, which does not parse.
+		{name: "torrent that does not parse", rep: &m2tp.ProbeReply{Result: &m2tp.ProbeReply_Torrent{Torrent: []byte("d4:junke")}},
+			clips: true, status: 422, body: noneJSON, kind: "torrent", outcome: "link_none"},
+		{name: "door without clips", rep: refusalReply("none"), status: 422, body: noneJSON, kind: "torrent", outcome: "link_none"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			webtor := []string{"webtor.io"}
+			var media []string
+			if c.clips {
+				media = webtor
+			}
+			m := probing(c.rep, nil)
+			lr := resolves(refusedClip("unsupported"), nil)
+			h, _, ts := clipWeb(t, m, lr, webtor, media, platformsJSON())
+			ts.On("Touch", mock.Anything, mock.Anything, mock.Anything).Return(nil, status.Error(codes.NotFound, "not found")).Maybe()
+			ts.On("Push", mock.Anything, mock.Anything, mock.Anything).Return(&tsp.PushReply{}, nil).Maybe()
+			inserts := linkInsertTotal.WithLabelValues(c.kind, c.outcome, "webtor.io", "")
+			before := counter(t, inserts)
+			rec := sendCtx(context.Background(), h, siteToken(t, "webtor.io", "", ""), clipPage)
+			require.Equal(t, c.status, rec.Code, rec.Body.String())
+			if c.status == 200 {
+				assert.Contains(t, rec.Body.String(), c.body)
+			} else {
+				assert.JSONEq(t, c.body, rec.Body.String())
+			}
+			assert.EqualValues(t, 1, counter(t, inserts)-before)
+			if c.clips {
+				assert.Len(t, lr.calls(), 1)
+			} else {
+				assert.Empty(t, lr.calls())
+			}
+			m.m.AssertNumberOfCalls(t, "Probe", 1)
+		})
+	}
+}
+
 // Plan RF 1: an infohash on a rule host is a torrent of the post, picked from
 // Probe's link_several; a position is a clip.
 func TestClipPick(t *testing.T) {
@@ -499,6 +558,7 @@ func TestClipPick(t *testing.T) {
 		ih := strings.Repeat("a", 40)
 		rec := send(t, h, "POST", "/resource/?pick="+ih, tok, []byte(clipPage))
 		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), `"code":"link_none"`) // no Resolve: not a post without a clip
 		assert.Empty(t, lr.calls())
 		m.m.AssertNumberOfCalls(t, "Probe", 1)
 		m.m.AssertCalled(t, "Probe", mock.Anything, mock.MatchedBy(func(in *m2tp.ProbeRequest) bool { return in.GetPick() == ih }), mock.Anything)
@@ -598,7 +658,7 @@ func TestClipMediaPathProbesFirst(t *testing.T) {
 		lr := resolves(refusedClip("unsupported"), nil)
 		h, _, _ := clipWeb(t, m, lr, webtor, webtor, platformsJSON())
 		rec := sendCtx(context.Background(), h, tok, file)
-		assert.Contains(t, rec.Body.String(), `"code":"link_none"`)
+		assert.Contains(t, rec.Body.String(), `"code":"link_clip_none"`)
 		assert.Len(t, lr.calls(), 1)
 		m.m.AssertNumberOfCalls(t, "Probe", 1)
 	})

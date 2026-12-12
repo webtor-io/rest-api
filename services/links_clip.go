@@ -155,8 +155,8 @@ func clipRefusal(class string) *apiError {
 		return linkError(http.StatusUnprocessableEntity, codeLinkClipNoFormat)
 	case "norange":
 		return linkError(http.StatusUnprocessableEntity, codeLinkNoRange)
-	case "signed":
-		return linkError(http.StatusUnprocessableEntity, codeLinkSigned)
+	case "signed": // the post is behind the rule's secret pattern: links.Normalize let it through
+		return linkError(http.StatusUnprocessableEntity, codeLinkClipPrivate)
 	case "local":
 		return linkError(http.StatusUnprocessableEntity, codeLinkLocal)
 	case "network", "timeout":
@@ -188,7 +188,8 @@ func (s *Web) answerResolve(g *gin.Context, rep *lrp.ResolveReply, cl callerClai
 
 // openClip answers the post at norm through Resolve; handled is false when
 // the post has no clip (unsupported) and the address goes to Probe, as one
-// off the list: a post with a magnet opens its torrent.
+// off the list: a post with a magnet opens its torrent, one with nothing is
+// link_clip_none (openLink).
 func (s *Web) openClip(g *gin.Context, norm, pick string, cl callerClaims, note *linkNote, deadline time.Time) (rr *ResourceResponse, handled bool, err error) {
 	rep, err := s.links.resolve(clipResolveKey(norm, pick), &lrp.ResolveRequest{Url: norm, Pick: pick}, deadline)
 	gone := g.Request.Context().Err() != nil
