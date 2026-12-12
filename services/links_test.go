@@ -603,7 +603,8 @@ func TestLinkInsertMetric(t *testing.T) {
 			"link_none", "link_listing", "link_several", "link_protected", "link_refused", "link_timeout", "link_local",
 			"link_file", "link_cloud", "link_platform", "link_signed", "link_door", "link_rate", "link_busy",
 			"link_norange", "link_type", "link_changed", "link_blocked", "link_gone", "link_own",
-			"link_clip_unavailable", "link_clip_noformat", "link_clip_broken"}, linkSeriesOf(t, kind, door), kind)
+			"link_clip_unavailable", "link_clip_noformat", "link_clip_broken", "link_clip_private", "link_clip_none"},
+			linkSeriesOf(t, kind, door), kind)
 	}
 
 	none, closed := linkInserts("link_none", "webtor.io"), linkInserts("link_door", "other")

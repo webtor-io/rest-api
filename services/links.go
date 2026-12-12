@@ -119,6 +119,8 @@ const (
 	codeLinkClipUnavailable = "link_clip_unavailable"
 	codeLinkClipNoFormat    = "link_clip_noformat"
 	codeLinkClipBroken      = "link_clip_broken"
+	codeLinkClipPrivate     = "link_clip_private"
+	codeLinkClipNone        = "link_clip_none" // Probe's none on a post Resolve found no clip in
 )
 
 // linkTexts are the ErrorResponse.Error of the link codes: English, never the address.
@@ -147,6 +149,9 @@ var linkTexts = map[string]string{
 	codeLinkClipUnavailable: "this clip is not available without signing in to the site, or it was removed",
 	codeLinkClipNoFormat:    "this clip has no single file that can be played from the site",
 	codeLinkClipBroken:      "clips of this site cannot be opened right now: try again later",
+	codeLinkClipPrivate:     "this post is in a private channel or group: only its members can see it",
+	codeLinkClipNone: "no video in this post can be opened from the site: it has none, " +
+		"the link leads to a channel or profile rather than a post, or the site shows its video only in its app",
 }
 
 // linkRefusals are the codes of magnet2torrent's refusal classes: class c is
@@ -556,6 +561,7 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 	if err != nil {
 		return nil, err
 	}
+	noClip := false // Resolve answered unsupported: the post has no clip
 	if clip && !pickHash {
 		// Ruling R9: a file's address on a platform host is opened as the file
 		// it was before clips. Resolve only when Probe answers no media file;
@@ -575,10 +581,17 @@ func (s *Web) openLink(g *gin.Context, body string, cl callerClaims, note *linkN
 		if rr, handled, err := s.openClip(g, norm, pick, cl, note, deadline); handled {
 			return rr, err
 		}
+		noClip = true
 	}
 	rep, err := s.probeLink(g, norm, pick, media, deadline)
 	if err != nil {
 		return nil, err
+	}
+	// A post without a clip is read as a page (ruling R9): its none is about
+	// a post, not a torrent page; every other answer is the page's.
+	if noClip && rep.GetRefusal().GetClass() == "none" {
+		note.kind = linkKindClip
+		return nil, linkError(http.StatusUnprocessableEntity, codeLinkClipNone)
 	}
 	return s.answerProbe(g, norm, media, rep, cl, note)
 }
