@@ -866,6 +866,10 @@ func TestClipNewVersionRefusals(t *testing.T) {
 		row{name: "refused", rep: refusedClip("refused"), status: 422, outcome: "link_clip_unavailable", resolved: true,
 			json: `{"error":"this clip is not available without signing in to the site, or it was removed","code":"link_clip_unavailable"}`},
 		row{name: "broken", rep: refusedClip("broken"), status: 422, json: brokenJSON, outcome: "link_clip_broken", resolved: true},
+		// The stored post's page now matches a secret pattern: a private channel
+		// or group, not a link carrying credentials (link_signed is Normalize's).
+		row{name: "signed", rep: refusedClip("signed"), status: 422, outcome: "link_clip_private", resolved: true,
+			json: `{"error":"this post is in a private channel or group: only its members can see it","code":"link_clip_private"}`},
 		// With a key the resolver answers the entry: candidates break the contract.
 		row{name: "candidates", rep: &lrp.ResolveReply{Result: &lrp.ResolveReply_Candidates{Candidates: &lrp.ClipCandidates{
 			Items: []*lrp.ClipCandidate{{Title: "First"}, {Title: "Second"}}}}}, status: 422, json: brokenJSON, outcome: "link_clip_broken", resolved: true},
