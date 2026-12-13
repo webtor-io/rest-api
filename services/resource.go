@@ -50,9 +50,8 @@ type Resource struct {
 }
 
 type File struct {
-	Path   []string
-	Size   int64
-	Pieces []Hash
+	Path []string
+	Size int64
 	// Pad marks a BEP 47 padding file: filler the encoder inserted so the
 	// next real file starts on a piece boundary. It stays in Files so the
 	// index of every file after it (ListItem.Index, /export/<idx>, the
@@ -73,24 +72,6 @@ func isPadFile(attr string, rel []string) bool {
 		return false
 	}
 	return rel[0] == ".pad" || strings.HasPrefix(rel[len(rel)-1], "_____padding_file")
-}
-
-const (
-	HashSize int = 20
-)
-
-type Hash [HashSize]byte
-
-func splitPieces(buf []byte) []Hash {
-	var chunk []byte
-	hashes := make([]Hash, 0, len(buf)/HashSize+1)
-	for len(buf) >= HashSize {
-		chunk, buf = buf[:HashSize], buf[HashSize:]
-		var h Hash
-		copy(h[:], chunk)
-		hashes = append(hashes, h)
-	}
-	return hashes
 }
 
 // linkManifestExpire is how long a web link's manifest is kept: a minute, not
@@ -175,15 +156,53 @@ func (s *ResourceMap) parseMagnet(b []byte) (*Resource, error) {
 	}, nil
 }
 
+// checkPieces refuses an info dict whose piece hashes do not match its files,
+// by the rules anacrolix's validateInfo applies when the seeder loads a
+// torrent, so a torrent the seeder would refuse is a bad torrent here too.
+// The piece length must also be positive: the count divides by it.
+func checkPieces(i *metainfo.Info) error {
+	if i.HasV2() {
+		// UpvertedFiles panics on a v2 file's pieces root that is neither
+		// empty nor 32 bytes. Only that is refused, not all of
+		// FileTree.Validate: the seeder accepts an empty root on a file.
+		bad := false
+		i.FileTree.Walk(nil, func(_ []string, ft *metainfo.FileTree) {
+			if n := len(ft.File.PiecesRoot); !ft.IsDir() && n != 0 && n != 32 {
+				bad = true
+			}
+		})
+		if bad {
+			return errors.New("pieces root has invalid length")
+		}
+	}
+	if len(i.Pieces)%20 != 0 {
+		return errors.New("pieces has invalid length")
+	}
+	if i.PieceLength <= 0 {
+		return errors.New("piece length must be positive")
+	}
+	// v2 piece counts come from the file tree; "pieces" is v1 only.
+	if !i.HasV2() && (i.TotalLength()+i.PieceLength-1)/i.PieceLength != int64(i.NumPieces()) {
+		return errors.New("piece count and file lengths are at odds")
+	}
+	return nil
+}
+
+// parseTorrent parses a .torrent, the body of a request or what torrent-store
+// or magnet2torrent returned: one that does not parse is "failed to parse
+// torrent", a 400 on every route.
 func (s *ResourceMap) parseTorrent(b []byte) (*Resource, error) {
 	br := bytes.NewReader(b)
 	mi, err := metainfo.Load(br)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to parse torrent")
 	}
 	i, err := mi.UnmarshalInfo()
+	if err == nil {
+		err = checkPieces(&i)
+	}
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to parse torrent")
 	}
 	name := i.Name
 	if i.NameUtf8 != "" {
@@ -195,22 +214,16 @@ func (s *ResourceMap) parseTorrent(b []byte) (*Resource, error) {
 		Size: i.PieceLength * int64(i.NumPieces()),
 		Type: ResourceTypeTorrent,
 	}
-	pieces := splitPieces(i.Pieces)
-
 	for _, f := range i.UpvertedFiles() {
-		// TorrentOffset, not a running sum: v2/hybrid torrents align files
-		// to piece boundaries, so the sum drifts after the first file.
-		start, end := f.TorrentOffset/i.PieceLength, (f.TorrentOffset+f.Length)/i.PieceLength
 		path := f.Path
 		if len(f.PathUtf8) > 0 {
 			path = f.PathUtf8
 		}
 		rel := dropEmptyComponents(path)
 		r.Files = append(r.Files, &File{
-			Path:   append([]string{name}, rel...),
-			Size:   f.Length,
-			Pieces: pieces[start:min(end+1, int64(len(pieces)))],
-			Pad:    isPadFile(f.Attr, rel),
+			Path: append([]string{name}, rel...),
+			Size: f.Length,
+			Pad:  isPadFile(f.Attr, rel),
 		})
 	}
 	r.Torrent = b
@@ -264,11 +277,7 @@ func (s *ResourceMap) parse(b []byte) (*Resource, error) {
 		}
 		return r, nil
 	} else {
-		r, err := s.parseTorrent(b)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to parse torrent")
-		}
-		return r, nil
+		return s.parseTorrent(b)
 	}
 }
 
