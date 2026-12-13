@@ -22,7 +22,7 @@ func encodeTorrent(t *testing.T, info any) []byte {
 // where the encoder set it, and from the ".pad/<n>" name where it did not.
 // Padding stays in Files at its own index.
 func TestParseTorrent_MarksPadFiles(t *testing.T) {
-	pieces := make([]byte, 20*4)
+	pieces := make([]byte, 20*3) // 2058 bytes in 1024-byte pieces
 	info := metainfo.Info{
 		Name:        "T",
 		PieceLength: 1024,

@@ -175,15 +175,39 @@ func (s *ResourceMap) parseMagnet(b []byte) (*Resource, error) {
 	}, nil
 }
 
+// checkPieces refuses an info dict whose piece hashes do not match its files,
+// by the rules anacrolix's validateInfo applies when the seeder loads a
+// torrent, so a torrent the seeder would refuse is a bad torrent here too.
+// The piece length must also be positive: parseTorrent divides by it.
+func checkPieces(i *metainfo.Info) error {
+	if len(i.Pieces)%HashSize != 0 {
+		return errors.New("pieces has invalid length")
+	}
+	if i.PieceLength <= 0 {
+		return errors.New("piece length must be positive")
+	}
+	// v2 piece counts come from the file tree; "pieces" is v1 only.
+	if !i.HasV2() && (i.TotalLength()+i.PieceLength-1)/i.PieceLength != int64(i.NumPieces()) {
+		return errors.New("piece count and file lengths are at odds")
+	}
+	return nil
+}
+
+// parseTorrent parses a .torrent, the body of a request or what torrent-store
+// or magnet2torrent returned: one that does not parse is "failed to parse
+// torrent", a 400 on every route.
 func (s *ResourceMap) parseTorrent(b []byte) (*Resource, error) {
 	br := bytes.NewReader(b)
 	mi, err := metainfo.Load(br)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to parse torrent")
 	}
 	i, err := mi.UnmarshalInfo()
+	if err == nil {
+		err = checkPieces(&i)
+	}
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to parse torrent")
 	}
 	name := i.Name
 	if i.NameUtf8 != "" {
@@ -196,11 +220,15 @@ func (s *ResourceMap) parseTorrent(b []byte) (*Resource, error) {
 		Type: ResourceTypeTorrent,
 	}
 	pieces := splitPieces(i.Pieces)
+	n := int64(len(pieces))
 
 	for _, f := range i.UpvertedFiles() {
 		// TorrentOffset, not a running sum: v2/hybrid torrents align files
 		// to piece boundaries, so the sum drifts after the first file.
-		start, end := f.TorrentOffset/i.PieceLength, (f.TorrentOffset+f.Length)/i.PieceLength
+		// Clamped, as checkPieces counts v1 pieces only: a v2-only torrent
+		// has none, and its files get none.
+		start := min(max(f.TorrentOffset/i.PieceLength, 0), n)
+		end := min(max((f.TorrentOffset+f.Length)/i.PieceLength+1, start), n)
 		path := f.Path
 		if len(f.PathUtf8) > 0 {
 			path = f.PathUtf8
@@ -209,7 +237,7 @@ func (s *ResourceMap) parseTorrent(b []byte) (*Resource, error) {
 		r.Files = append(r.Files, &File{
 			Path:   append([]string{name}, rel...),
 			Size:   f.Length,
-			Pieces: pieces[start:min(end+1, int64(len(pieces)))],
+			Pieces: pieces[start:end],
 			Pad:    isPadFile(f.Attr, rel),
 		})
 	}
@@ -264,11 +292,7 @@ func (s *ResourceMap) parse(b []byte) (*Resource, error) {
 		}
 		return r, nil
 	} else {
-		r, err := s.parseTorrent(b)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to parse torrent")
-		}
-		return r, nil
+		return s.parseTorrent(b)
 	}
 }
 
