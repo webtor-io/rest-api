@@ -76,6 +76,7 @@ func (s *URLBuilder) Build(r *Resource, i *ListItem, g ParamGetter, et ExportTyp
 		subdomainsK8SPool: s.subdomainsK8SPool,
 		pathPrefix:        s.pathPrefix,
 		vc:                s.vc,
+		et:                et,
 	}
 	if et == ExportTypeTorrentStat {
 		// ?stats=true is a question to link-seeder; the mod would hand it
@@ -128,6 +129,7 @@ type BaseURLBuilder struct {
 	useSubdomains     bool
 	pathPrefix        string
 	vc                *VaultCopies
+	et                ExportType
 }
 
 type DownloadURLBuilder struct {
@@ -335,9 +337,43 @@ func (s *BaseURLBuilder) BuildDomain(i *MyURL) (u *MyURL, err error) {
 		if len(subs) > 0 {
 			domain = subs[0] + "." + domain
 		}
+		if s.et == ExportTypeDownload {
+			choice := exportHostHome
+			if sub := s.vaultSpread(pool, role); sub != "" {
+				domain = sub + "." + du.Host
+				choice = exportHostVaultSpread
+			}
+			exportHostTotal.WithLabelValues(choice).Inc()
+		}
 	}
 	u.Host = domain
 	return
+}
+
+// vaultSpread is the subdomain a download (a file or ~arch) goes to instead
+// of the infohash's home, "" for home. Only for a torrent Vault holds whole:
+// whatever node the client lands on, the seeder answers it with a redirect to
+// Vault, and the bytes come from S3 through that node's s3-cache. Keyed by
+// the token's sessionID, so one session stays on one node; never for Vault's
+// own reads, and never fails the export. Vault is asked last: with no
+// labelled node left, or without VAULT_TORRENTS, it is not asked at all.
+func (s *BaseURLBuilder) vaultSpread(pool, role string) string {
+	if role == roleVault {
+		return ""
+	}
+	claims, err := s.getClaims()
+	if err != nil {
+		return ""
+	}
+	session, _ := claims["sessionID"].(string)
+	if session == "" {
+		return ""
+	}
+	sub, err := s.sd.VaultSpread(s.r.ID, session, pool, role)
+	if err != nil || sub == "" || !s.vc.Whole(s.r.ID) {
+		return ""
+	}
+	return sub
 }
 
 func (s *BaseURLBuilder) GetLastName() string {

@@ -35,6 +35,10 @@ type NodeStat struct {
 	Subdomain    string
 	RolesAllowed []string
 	RolesDenied  []string
+	// VaultSpread: label <prefix>vault-spread=true. The node takes downloads
+	// of torrents Vault holds whole, spread by session (BuildDomain); no
+	// labelled node, no spreading.
+	VaultSpread bool
 }
 
 func (s *NodeStat) IsAllowed(role string) bool {
@@ -115,6 +119,7 @@ func (s *NodesStat) Get() ([]NodeStat, error) {
 				Pools:        pools,
 				RolesAllowed: s.getLabelList(n, "roles-allowed"),
 				RolesDenied:  s.getLabelList(n, "roles-denied"),
+				VaultSpread:  n.GetLabels()[s.labelPrefix+"vault-spread"] == "true",
 			})
 		}
 		sort.Slice(res, func(i, j int) bool {
