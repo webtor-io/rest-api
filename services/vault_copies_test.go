@@ -444,3 +444,12 @@ func TestVaultCopiesFor(t *testing.T) {
 		assert.Equal(t, c.class == "link", off.For(c.id), "VAULT_TORRENTS off: %s (%s)", c.id, c.class)
 	}
 }
+
+// The production terms are pinned: web-ui's job key window (jobs/scripts
+// vaultSettle) is vaultCopiesNegTTL + 5 s, and E3 promises links <= 30 s.
+// Changing either here without web-ui is the 14.12 replay again.
+func TestVaultCopiesProductionTerms(t *testing.T) {
+	assert.Equal(t, time.Hour, vaultCopiesNegTTL, "web-ui jobs/scripts vaultSettle must stay this + 5 s")
+	assert.Equal(t, 30*time.Second, vaultCopiesTTL)
+	assert.Equal(t, 5*time.Second, vaultCopiesErrorTTL)
+}
