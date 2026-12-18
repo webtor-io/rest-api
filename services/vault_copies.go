@@ -33,9 +33,21 @@ const vaultPartialHeader = "X-Vault-Partial"
 
 const (
 	vaultCopyCheckTimeout = time.Second
-	vaultCopiesTTL        = 30 * time.Second
-	vaultCopiesErrorTTL   = 5 * time.Second
-	vaultCopiesCapacity   = 10000
+	// vaultCopiesTTL keeps a root that is whole or partial, a file's answer,
+	// and a link's "not held".
+	vaultCopiesTTL = 30 * time.Second
+	// vaultCopiesNegTTL keeps a torrent's "not held" (a root 404 without
+	// X-Vault-Partial): owner 18.12, P3 K1, the best term of a week's replay
+	// (Vault calls -3.6 % to -5.5 %; past an hour more saves miss ~v and K1
+	// worsens). A torrent saved meanwhile gets ~v up to this late: web-ui's job
+	// key window (jobs/scripts vaultSettle) must be this + 5 s, and K3's
+	// remainder (addresses issued before rest-api saw the copy) grows to
+	// <= 3600 s. Links keep vaultCopiesTTL: E3 promises them <= 30 s.
+	vaultCopiesNegTTL   = time.Hour
+	vaultCopiesErrorTTL = 5 * time.Second
+	// Per map. The replay put <= 686 "not held" ids on a pod per hour; the
+	// map evicts past 9000.
+	vaultCopiesCapacity = 10000
 )
 
 const (
@@ -64,12 +76,13 @@ func RegisterVaultCopiesFlags(f []cli.Flag) []cli.Flag {
 // a resource stored whole; its 404 says X-Vault-Partial: 1 when the resource is
 // in Vault but not wholly stored, and only then is /webseed/<id>/<path> asked,
 // which answers 200 to a stored file. A resource Vault does not hold, almost
-// every torrent, costs one request.
+// every torrent, costs one request (a torrent's, one an hour on a pod).
 type VaultCopies struct {
 	base     string // VAULT_URL without the trailing "/"
 	torrents bool   // VAULT_TORRENTS: torrents get ~v as well as links
 	cl       *http.Client
 	roots    *lazymap.LazyMap[copyRoot] // per id
+	absent   *lazymap.LazyMap[struct{}] // torrent ids whose root said "not held", vaultCopiesNegTTL
 	files    *lazymap.LazyMap[bool]     // per /webseed/<id>/<escaped path>
 }
 
@@ -129,19 +142,26 @@ func validVaultURL(raw string) bool {
 // not a copy, and following it to a page that answers 200 would put ~v on
 // every link.
 func newVaultCopies(base string, cl *http.Client) *VaultCopies {
+	return newVaultCopiesTTL(base, cl, vaultCopiesTTL, vaultCopiesNegTTL, vaultCopiesErrorTTL)
+}
+
+// newVaultCopiesTTL is newVaultCopies with its terms, which tests shorten:
+// lazymap's timers run on the real clock.
+func newVaultCopiesTTL(base string, cl *http.Client, ttl, negTTL, errTTL time.Duration) *VaultCopies {
 	noRedirects := *cl
 	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	cfg := &lazymap.Config{
-		Expire:      vaultCopiesTTL,
-		ErrorExpire: vaultCopiesErrorTTL,
+		Expire:      ttl,
+		ErrorExpire: errTTL,
 		StoreErrors: true,
 		Capacity:    vaultCopiesCapacity,
 	}
 	return &VaultCopies{
-		base:  base,
-		cl:    &noRedirects,
-		roots: lazymap.New[copyRoot](cfg),
-		files: lazymap.New[bool](cfg),
+		base:   base,
+		cl:     &noRedirects,
+		roots:  lazymap.New[copyRoot](cfg),
+		absent: lazymap.New[struct{}](&lazymap.Config{Expire: negTTL, Capacity: vaultCopiesCapacity}),
+		files:  lazymap.New[bool](cfg),
 	}
 }
 
@@ -149,7 +169,16 @@ func newVaultCopies(base string, cl *http.Client) *VaultCopies {
 // to the source, rather than failing every link while Vault is down. path is
 // the file's path in the resource, "/dir/name" as listed.
 func (s *VaultCopies) Stored(id, path string) bool {
-	root, _ := s.roots.Get(id, func() (copyRoot, error) { return s.checkRoot(id) })
+	// lazymap has one Expire per map, so a torrent's "not held" outlives the
+	// roots entry in absent. Status reads it without Touch, which would re-arm
+	// the timer and keep a hot id for good.
+	if st, _ := s.absent.Status(id); st == lazymap.Done {
+		return false
+	}
+	root, err := s.roots.Get(id, func() (copyRoot, error) { return s.checkRoot(id) })
+	if root == rootNone && err == nil && !links.Is(id) {
+		_, _ = s.absent.Get(id, func() (struct{}, error) { return struct{}{}, nil })
+	}
 	if root != rootPartial {
 		return root == rootWhole
 	}
