@@ -122,7 +122,7 @@ func TestVaultSpreadDownload(t *testing.T) {
 
 	arch := spreadBuild(t, ub, torrentID, spreadDir, ExportTypeDownload, "free", "s1")
 	assert.True(t, labelled[arch.Host], arch.Host)
-	assert.Equal(t, "/"+torrentID+"/dir~arch/dir.zip", arch.Path)
+	assert.Equal(t, "/"+torrentID+"/dir~v~arch/dir.zip", arch.Path)
 	assert.Equal(t, file.Host, arch.Host, "one session, one torrent: one node")
 
 	other := spreadBuilder(t, spreadNodes(torrentID, labelsAllButHome), vault, true)
@@ -180,11 +180,13 @@ func TestVaultSpreadExclusions(t *testing.T) {
 		{"upload", vaultTestUploadID, vaultMP4, ExportTypeDownload, whole, true, "free", "s1", labelsAllButHome, true},
 		{"link", linkTestID, vaultMP4, ExportTypeDownload, whole, true, "free", "s1", labelsAllButHome, false},
 		{"role vault", torrentID, spreadDir, ExportTypeDownload, whole, true, roleVault, "s1", labelsAllButHome, true},
-		{"empty session", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "", labelsAllButHome, true},
-		{"no labelled node", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsNone, true},
-		{"labelled only outside the pool", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsOutside, true},
-		{"labelled nodes drained", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsDrained, true},
-		{"labelled nodes drained, no role", torrentID, spreadDir, ExportTypeDownload, whole, true, "", "s1", labelsDrained, true},
+		// The archive asks Vault itself now (~v~arch, Whole): the spread's
+		// own order is seen in the host only.
+		{"empty session", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "", labelsAllButHome, false},
+		{"no labelled node", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsNone, false},
+		{"labelled only outside the pool", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsOutside, false},
+		{"labelled nodes drained", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsDrained, false},
+		{"labelled nodes drained, no role", torrentID, spreadDir, ExportTypeDownload, whole, true, "", "s1", labelsDrained, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var vault *httptest.Server

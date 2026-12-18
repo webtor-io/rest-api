@@ -280,11 +280,11 @@ func (s *BaseURLBuilder) BuildBaseURL(i *MyURL) (u *MyURL, err error) {
 	u.cached = cached
 	// url-import E3, P3: a link file, or under VAULT_TORRENTS a torrent file,
 	// whose copy Vault holds is read through thp's ~v mod (Vault decides: the
-	// copy, or the source). Added after the ?done probe, so the probe and its
-	// CacheMap key stay without the mod; the builders' mods (~vod, ~hls, ~vi,
-	// ~vtt) follow it. The name after ~v/ is thp's Content-Disposition name on
-	// ?download. A token that does not parse adds nothing: VAULT_URL must never
-	// fail an export.
+	// copy, or the source); an archive gets its ~v in BuildDownloadURL. Added
+	// after the ?done probe, so the probe and its CacheMap key stay without the
+	// mod; the builders' mods (~vod, ~hls, ~vi, ~vtt) follow it. The name after
+	// ~v/ is thp's Content-Disposition name on ?download. A token that does not
+	// parse adds nothing: VAULT_URL must never fail an export.
 	if s.vc != nil && s.vc.For(s.r.ID) && s.i.Type == ListTypeFile {
 		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Stored(s.r.ID, s.i.PathStr) {
 			if strings.Contains(s.i.PathStr, ServiceSeparator) {
@@ -461,6 +461,19 @@ func (s *DownloadURLBuilder) BuildDownloadURL(i *MyURL) (u *MyURL, err error) {
 			l += ".tar"
 		} else {
 			l += ".zip"
+		}
+		// Owner 18.12: the archive of a torrent Vault holds whole goes
+		// "<dir>~v~arch/": torrent-archiver sees X-Path = X-Origin-Path + "~v"
+		// and reads each file through ~v. The file rule otherwise: not for
+		// Vault's own reads, not with "~" in the path (thp would carry a
+		// "~x:y" extra into ~v), never a failed export. After the ?done probe,
+		// as for files.
+		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Whole(s.r.ID) {
+			if strings.Contains(s.i.PathStr, ServiceSeparator) {
+				log.WithField("id", s.r.ID).Info(vaultTildeInPath)
+			} else {
+				u.Path += ServiceSeparator + string(ServiceTypeVault)
+			}
 		}
 		u.Path += ServiceSeparator + string(ServiceTypeArchive) + "/" + l
 		paths, perr := s.getSelectedPaths()
