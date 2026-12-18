@@ -465,9 +465,12 @@ func (s *DownloadURLBuilder) BuildDownloadURL(i *MyURL) (u *MyURL, err error) {
 		// Owner 18.12: the archive of a torrent Vault holds whole goes
 		// "<dir>~v~arch/": torrent-archiver sees X-Path = X-Origin-Path + "~v"
 		// and reads each file through ~v. The file rule otherwise: not for
-		// Vault's own reads, not with "~" in the path (thp would carry a
-		// "~x:y" extra into ~v), never a failed export. After the ?done probe,
-		// as for files.
+		// Vault's own reads, never a failed export, after the ?done probe.
+		// Not with "~" in the path either, only to keep that rule one rule:
+		// the archiver reads a file whose path has "~" without ~v, and under
+		// such a directory that is every file. A file the mod passes back
+		// (no copy, Vault's PG down) thp fetches from itself as an external
+		// request: limiter slots and the viewer's bucket (P3 contract, r3).
 		if role, err := s.getRole(); err == nil && role != roleVault && s.vc.Whole(s.r.ID) {
 			if strings.Contains(s.i.PathStr, ServiceSeparator) {
 				log.WithField("id", s.r.ID).Info(vaultTildeInPath)

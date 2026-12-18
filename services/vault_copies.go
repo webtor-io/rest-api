@@ -52,7 +52,7 @@ const (
 
 const (
 	vaultCopyCheckFailed = "vault copies: copy check failed, the export goes without ~v"
-	vaultTildeInPath     = "vault copies: the file path has ~, the export goes without ~v"
+	vaultTildeInPath     = "vault copies: the path has ~, the export goes without ~v"
 )
 
 // RegisterVaultCopiesFlags reads VAULT_URL only: VAULT_SERVICE_HOST and
