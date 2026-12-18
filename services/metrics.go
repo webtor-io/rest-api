@@ -139,6 +139,21 @@ var (
 		Name:      "insert_total",
 		Help:      "Web addresses posted to POST /resource/, by kind, outcome, door and repeat; repeat is unknown without Redis, with an empty EXPORT_API_SECRET, or on a Redis error or timeout.",
 	}, []string{"kind", "outcome", "door", "repeat"})
+
+	// The host of each download export (a file or ~arch) under subdomains:
+	// home is the infohash's rendezvous node, vault_spread a node labelled
+	// vault-spread, picked by session for a torrent Vault holds whole.
+	exportHostTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "export",
+		Name:      "host_total",
+		Help:      "Download exports by the host chosen: the infohash's home node, or a vault-spread node for a torrent Vault holds whole.",
+	}, []string{"choice"})
+)
+
+const (
+	exportHostHome        = "home"
+	exportHostVaultSpread = "vault_spread"
 )
 
 func init() {
@@ -162,6 +177,9 @@ func init() {
 	}
 	for _, outcome := range []string{"allowed", "refused", "unavailable", "disabled", "outdated"} {
 		privateLookupsTotal.WithLabelValues(outcome)
+	}
+	for _, choice := range []string{exportHostHome, exportHostVaultSpread} {
+		exportHostTotal.WithLabelValues(choice)
 	}
 }
 

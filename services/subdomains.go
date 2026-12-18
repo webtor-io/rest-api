@@ -170,3 +170,30 @@ func (s *Subdomains) Get(infohash string, pool string, role string) ([]string, e
 	}
 	return res[0:l], nil
 }
+
+// VaultSpread is the subdomain of the node, among those Get chooses from
+// (subdomain, pool, role: a drain via roles-allowed still wins) that carry
+// the vault-spread label, that rendezvous ranks first for infohash and
+// session; "" when no such node is left. rendezvousOrder itself is pinned to
+// thp's vector: only the key differs. One session stays on one node, sessions
+// spread over the labelled ones.
+func (s *Subdomains) VaultSpread(infohash, session, pool, role string) (string, error) {
+	stats, err := s.getScoredStats(infohash, pool, role)
+	if err != nil {
+		return "", err
+	}
+	subs := map[string]string{}
+	var names []string
+	for _, st := range stats {
+		// IsAllowed also for an empty role: getScoredStats skips the role
+		// filter then, and a drained node must not take spread downloads.
+		if st.VaultSpread && st.IsAllowed(role) {
+			subs[st.Name] = st.Subdomain
+			names = append(names, st.Name)
+		}
+	}
+	if len(names) == 0 {
+		return "", nil
+	}
+	return subs[rendezvousOrder(infohash+"\x00"+session, names)[0]], nil
+}

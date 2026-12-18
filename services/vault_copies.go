@@ -169,16 +169,7 @@ func newVaultCopiesTTL(base string, cl *http.Client, ttl, negTTL, errTTL time.Du
 // to the source, rather than failing every link while Vault is down. path is
 // the file's path in the resource, "/dir/name" as listed.
 func (s *VaultCopies) Stored(id, path string) bool {
-	// lazymap has one Expire per map, so a torrent's "not held" outlives the
-	// roots entry in absent. Status reads it without Touch, which would re-arm
-	// the timer and keep a hot id for good.
-	if st, _ := s.absent.Status(id); st == lazymap.Done {
-		return false
-	}
-	root, err := s.roots.Get(id, func() (copyRoot, error) { return s.checkRoot(id) })
-	if root == rootNone && err == nil && !links.Is(id) {
-		_, _ = s.absent.Get(id, func() (struct{}, error) { return struct{}{}, nil })
-	}
+	root := s.root(id)
 	if root != rootPartial {
 		return root == rootWhole
 	}
@@ -190,6 +181,31 @@ func (s *VaultCopies) Stored(id, path string) bool {
 		return copyStored(id, code, err)
 	})
 	return stored
+}
+
+// Whole: a torrent, under VAULT_TORRENTS, whose /webseed/<id>/ root answers
+// 200 — the check and the cache Stored uses, so ~v and the spread of
+// downloads (BuildDomain) cost Vault one HEAD per id between them. Never a
+// link or an upload, false on any error, and Vault is not asked without
+// VAULT_TORRENTS. nil (no VAULT_URL) is false.
+func (s *VaultCopies) Whole(id string) bool {
+	return s != nil && !links.Is(id) && s.For(id) && s.root(id) == rootWhole
+}
+
+// root is rootNone whenever the check fails (checkRoot's value, or lazymap's
+// zero on a panic).
+func (s *VaultCopies) root(id string) copyRoot {
+	// lazymap has one Expire per map, so a torrent's "not held" outlives the
+	// roots entry in absent. Status reads it without Touch, which would re-arm
+	// the timer and keep a hot id for good.
+	if st, _ := s.absent.Status(id); st == lazymap.Done {
+		return rootNone
+	}
+	r, err := s.roots.Get(id, func() (copyRoot, error) { return s.checkRoot(id) })
+	if r == rootNone && err == nil && !links.Is(id) {
+		_, _ = s.absent.Get(id, func() (struct{}, error) { return struct{}{}, nil })
+	}
+	return r
 }
 
 func (s *VaultCopies) checkRoot(id string) (copyRoot, error) {
