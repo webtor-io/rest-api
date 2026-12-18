@@ -185,7 +185,9 @@ func (s *Subdomains) VaultSpread(infohash, session, pool, role string) (string, 
 	subs := map[string]string{}
 	var names []string
 	for _, st := range stats {
-		if st.VaultSpread {
+		// IsAllowed also for an empty role: getScoredStats skips the role
+		// filter then, and a drained node must not take spread downloads.
+		if st.VaultSpread && st.IsAllowed(role) {
 			subs[st.Name] = st.Subdomain
 			names = append(names, st.Name)
 		}

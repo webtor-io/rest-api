@@ -184,6 +184,7 @@ func TestVaultSpreadExclusions(t *testing.T) {
 		{"no labelled node", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsNone, true},
 		{"labelled only outside the pool", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsOutside, true},
 		{"labelled nodes drained", torrentID, spreadDir, ExportTypeDownload, whole, true, "free", "s1", labelsDrained, true},
+		{"labelled nodes drained, no role", torrentID, spreadDir, ExportTypeDownload, whole, true, "", "s1", labelsDrained, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var vault *httptest.Server
