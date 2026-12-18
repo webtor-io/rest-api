@@ -23,7 +23,7 @@ const (
 	vaultLineOnTor  = "vault copies: on, ~v for links and torrents with a stored copy"
 	vaultLineOff    = "vault copies: off, VAULT_URL is not set"
 	vaultCheckFails = "vault copies: copy check failed, the export goes without ~v"
-	vaultTildeSkips = "vault copies: the file path has ~, the export goes without ~v"
+	vaultTildeSkips = "vault copies: the path has ~, the export goes without ~v"
 )
 
 // vaultCopiesFromEnv runs NewVaultCopies (http.DefaultClient) with, of the

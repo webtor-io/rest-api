@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -207,6 +208,12 @@ func TestVaultModWithoutToken(t *testing.T) {
 	u, err := ub.Build(&Resource{ID: linkTestID, Name: "b.mp4"}, vaultMP4, stubParamGetter{}, ExportTypeDownload)
 	require.NoError(t, err)
 	assert.Equal(t, "/link/"+linkTestID+"/b.mp4", u.Path)
+	// The archive of a torrent Vault holds whole, under VAULT_TORRENTS: no
+	// role, no ~v.
+	ub.vc.torrents = true
+	u, err = ub.Build(&Resource{ID: archiveTestID, Name: "dir"}, vaultDir, stubParamGetter{}, ExportTypeDownload)
+	require.NoError(t, err)
+	assert.Equal(t, "/"+archiveTestID+"/dir~arch/dir.zip", u.Path)
 	assert.Empty(t, calls())
 }
 
@@ -312,14 +319,117 @@ func TestVaultTorrentsOffByteForByte(t *testing.T) {
 	}
 }
 
-// A torrent directory is an archive: no ~v under VAULT_TORRENTS, Vault not asked.
-func TestVaultModTorrentDirectory(t *testing.T) {
+// archiveTestID is a synthetic torrent: 40 lower-case hex, neither the link
+// class nor an upload.
+const archiveTestID = "0123456789abcdef0123456789abcdef01234567"
+
+var (
+	vaultRootDir = &ListItem{PathStr: "/", Type: ListTypeDirectory}
+	vaultDir     = &ListItem{Name: "dir", PathStr: "/dir", Path: []string{"dir"}, Type: ListTypeDirectory}
+)
+
+// Owner's decision 18.12: the archive of a torrent Vault holds whole is
+// "<dir>~v~arch/<name>". thp e078c5d hands torrent-archiver X-Path
+// "<dir>~v" and X-Origin-Path "<dir>" (services/url_parser.go:201-215,
+// web.go:693-694; "/~v" and "/" for the root), and the archiver then reads
+// each file through ~v. Everything else is today's ~arch; Vault is asked only
+// where Whole asks it, and a failed check is no ~v, never a failed export.
+func TestVaultModTorrentArchive(t *testing.T) {
+	T := "/" + archiveTestID
+	nested := &ListItem{Name: "b", PathStr: "/a/b", Path: []string{"a", "b"}, Type: ListTypeDirectory}
+	tilde := &ListItem{Name: "S~1:2", PathStr: "/S~1:2", Path: []string{"S~1:2"}, Type: ListTypeDirectory}
+	under := &ListItem{Name: "sub", PathStr: "/S~1:2/sub", Path: []string{"S~1:2", "sub"}, Type: ListTypeDirectory}
+	partial := func(t *testing.T) *httptest.Server { s, _ := vaultPartialStub(t, http.StatusNotFound, nil); return s }
+	stub := func(code int) func(t *testing.T) *httptest.Server {
+		return func(t *testing.T) *httptest.Server { s, _ := vaultStub(t, code); return s }
+	}
+	for _, c := range []struct {
+		name      string
+		id        string
+		item      *ListItem
+		et        ExportType
+		vault     func(t *testing.T) *httptest.Server // nil: no VAULT_URL
+		torrents  bool
+		role      string
+		wantPath  string
+		wantCalls int
+		wantSkips int
+	}{
+		{"whole", archiveTestID, vaultDir, ExportTypeDownload, stub(200), true, "free", T + "/dir~v~arch/dir.zip", 1, 0},
+		{"whole, root", archiveTestID, vaultRootDir, ExportTypeDownload, stub(200), true, "free", T + "/~v~arch/Show.zip", 1, 0},
+		{"whole, nested", archiveTestID, nested, ExportTypeDownload, stub(200), true, "free", T + "/a/b~v~arch/b.zip", 1, 0},
+		{"partial", archiveTestID, vaultDir, ExportTypeDownload, partial, true, "free", T + "/dir~arch/dir.zip", 1, 0},
+		{"not held", archiveTestID, vaultDir, ExportTypeDownload, stub(404), true, "free", T + "/dir~arch/dir.zip", 1, 0},
+		{"check fails", archiveTestID, vaultDir, ExportTypeDownload, stub(500), true, "free", T + "/dir~arch/dir.zip", 1, 0},
+		{"role vault", archiveTestID, vaultDir, ExportTypeDownload, stub(200), true, roleVault, T + "/dir~arch/dir.zip", 0, 0},
+		{"~ in the directory", archiveTestID, tilde, ExportTypeDownload, stub(200), true, "free", T + "/S~1:2~arch/S~1:2.zip", 1, 1},
+		{"~ above the directory", archiveTestID, under, ExportTypeDownload, stub(200), true, "free", T + "/S~1:2/sub~arch/sub.zip", 1, 1},
+		{"~, not held", archiveTestID, tilde, ExportTypeDownload, stub(404), true, "free", T + "/S~1:2~arch/S~1:2.zip", 1, 0},
+		{"VAULT_TORRENTS off", archiveTestID, vaultDir, ExportTypeDownload, stub(200), false, "free", T + "/dir~arch/dir.zip", 0, 0},
+		{"no VAULT_URL", archiveTestID, vaultDir, ExportTypeDownload, nil, true, "free", T + "/dir~arch/dir.zip", 0, 0},
+		{"link", linkTestID, vaultDir, ExportTypeDownload, stub(200), true, "free", "/link/" + linkTestID + "/dir~arch/dir.zip", 0, 0},
+		{"upload", vaultTestUploadID, vaultDir, ExportTypeDownload, stub(200), true, "free", "/" + vaultTestUploadID + "/dir~arch/dir.zip", 0, 0},
+		{"stream of the directory", archiveTestID, vaultDir, ExportTypeStream, stub(200), true, "free", T + "/dir", 0, 0},
+		{"subtitles of the directory", archiveTestID, vaultDir, ExportTypeSubtitles, stub(200), true, "free", T + "/dir~vi/subtitles.json", 0, 0},
+		{"torrent stat of the directory", archiveTestID, vaultDir, ExportTypeTorrentStat, stub(200), true, "free", T + "/dir", 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ub, _, probePaths := vaultExportBuilder(t, 0, c.role)
+			var calls atomic.Int32
+			if c.vault != nil {
+				srv := c.vault(t)
+				inner := srv.Config.Handler
+				srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					inner.ServeHTTP(w, r)
+				})
+				ub.vc = newVaultCopies(srv.URL, srv.Client())
+				ub.vc.torrents = c.torrents
+			}
+			hook := test.NewGlobal()
+			u, err := ub.Build(&Resource{ID: c.id, Name: "Show"}, c.item, stubParamGetter{}, c.et)
+			require.NoError(t, err)
+			require.NotNil(t, u)
+			assert.Equal(t, c.wantPath, u.Path)
+			assert.Equal(t, c.wantCalls, int(calls.Load()))
+			for _, p := range probePaths() {
+				assert.NotContains(t, p, "~v", "the ?done probe and its CacheMap key go without the mod")
+			}
+			skips := 0
+			for _, e := range hook.AllEntries() {
+				assert.NotContains(t, e.Message+" "+fmt.Sprint(e.Data), "S~1", "the line carries no path")
+				if e.Message == vaultTildeSkips {
+					skips++
+				}
+			}
+			assert.Equal(t, c.wantSkips, skips)
+			switch c.et {
+			case ExportTypeDownload:
+				assert.Equal(t, "true", u.Query().Get("download"))
+			case ExportTypeTorrentStat:
+				assert.Equal(t, "true", u.Query().Get("stats"))
+			}
+		})
+	}
+}
+
+// ~v changes the archive's path only: the format and the selection (?paths)
+// are the query built without it, byte for byte.
+func TestVaultModTorrentArchiveQuery(t *testing.T) {
+	g := tokenGetter{query: map[string]string{"archive-format": "tar", "paths": "dir/b.mkv"}}
+	r := &Resource{ID: archiveTestID, Name: "Show", Files: []*File{{Path: []string{"dir", "b.mkv"}}, {Path: []string{"dir", "c.mkv"}}}}
 	ub, vaultCalls, _ := vaultTorrentBuilder(t, 200, "free")
-	dir := &ListItem{Name: "dir", PathStr: "/dir", Path: []string{"dir"}, Type: ListTypeDirectory}
-	u, err := ub.Build(&Resource{ID: torrentID, Name: "dir"}, dir, stubParamGetter{}, ExportTypeDownload)
+	plain := *ub
+	plain.vc = nil
+	want, err := plain.Build(r, vaultDir, g, ExportTypeDownload)
 	require.NoError(t, err)
-	assert.Equal(t, "/"+torrentID+"/dir~arch/dir.zip", u.Path)
-	assert.Equal(t, 0, vaultCalls())
+	got, err := ub.Build(r, vaultDir, g, ExportTypeDownload)
+	require.NoError(t, err)
+	assert.Equal(t, "/"+archiveTestID+"/dir~arch/dir.tar", want.Path)
+	assert.Equal(t, "/"+archiveTestID+"/dir~v~arch/dir.tar", got.Path)
+	assert.Equal(t, []string{"dir/b.mkv"}, got.Query()["paths"])
+	assert.Equal(t, want.RawQuery, got.RawQuery)
+	assert.Equal(t, 1, vaultCalls())
 }
 
 // A torrent file whose path has "~" is read from the seeder, as before P3: ~v
