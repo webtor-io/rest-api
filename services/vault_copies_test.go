@@ -234,6 +234,54 @@ func TestVaultCopiesErrorExpires(t *testing.T) {
 	assert.Len(t, calls(), 2)
 }
 
+// vaultTorrentTestID is a made-up infohash.
+const vaultTorrentTestID = "0123456789abcdef0123456789abcdef01234567"
+
+// Owner 18.12 (P3 K1): only a torrent's "not held" is kept for the negative
+// term; whole, partial (and its file) and a link's "not held" for the term,
+// a failure for the error term. Terms shortened: err 50 ms, ttl 400 ms, neg
+// 1.6 s. calls are Vault's requests seen by each checkpoint, where Stored
+// runs again: 0, 200 ms (err over), 600 ms (ttl over), 1.8 s (neg over). A
+// hot id asked at every checkpoint still expires at neg: Stored must not
+// re-arm absent's timer.
+func TestVaultCopiesTerms(t *testing.T) {
+	discardLog(t)
+	checkpoints := []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond, 1800 * time.Millisecond}
+	for _, c := range []struct {
+		name    string
+		id      string
+		code    int
+		partial bool // the root says X-Vault-Partial: 1, the file 200
+		want    bool
+		calls   []int
+	}{
+		{"torrent not held", vaultTorrentTestID, http.StatusNotFound, false, false, []int{1, 1, 1, 2}},
+		{"link not held", linkTestID, http.StatusNotFound, false, false, []int{1, 1, 2, 3}},
+		{"torrent whole", vaultTorrentTestID, http.StatusOK, false, true, []int{1, 1, 2, 3}},
+		{"torrent partial", vaultTorrentTestID, http.StatusNotFound, true, true, []int{2, 2, 4, 6}},
+		{"torrent check fails", vaultTorrentTestID, http.StatusInternalServerError, false, false, []int{1, 2, 3, 4}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var srv *httptest.Server
+			var calls func() []string
+			if c.partial {
+				srv, calls = vaultPartialStub(t, c.code, map[string]int{"/webseed/" + c.id + "/b.mkv": http.StatusOK})
+			} else {
+				srv, calls = vaultStub(t, c.code)
+			}
+			vc := newVaultCopiesTTL(srv.URL, srv.Client(), 400*time.Millisecond, 1600*time.Millisecond, 50*time.Millisecond)
+			start := time.Now()
+			for i, at := range checkpoints {
+				time.Sleep(time.Until(start.Add(at)))
+				assert.Equal(t, c.want, vc.Stored(c.id, "/b.mkv"), "at %s", at)
+				assert.Equal(t, c.want, vc.Stored(c.id, "/b.mkv"), "at %s", at)
+				assert.Len(t, calls(), c.calls[i], "at %s", at)
+			}
+		})
+	}
+}
+
 func TestVaultCopiesDeadVault(t *testing.T) {
 	discardLog(t)
 	hook := test.NewGlobal()
@@ -395,4 +443,13 @@ func TestVaultCopiesFor(t *testing.T) {
 		assert.Equal(t, c.class != "other", on.For(c.id), "VAULT_TORRENTS on: %s (%s)", c.id, c.class)
 		assert.Equal(t, c.class == "link", off.For(c.id), "VAULT_TORRENTS off: %s (%s)", c.id, c.class)
 	}
+}
+
+// The production terms are pinned: web-ui's job key window (jobs/scripts
+// vaultSettle) is vaultCopiesNegTTL + 5 s, and E3 promises links <= 30 s.
+// Changing either here without web-ui is the 14.12 replay again.
+func TestVaultCopiesProductionTerms(t *testing.T) {
+	assert.Equal(t, time.Hour, vaultCopiesNegTTL, "web-ui jobs/scripts vaultSettle must stay this + 5 s")
+	assert.Equal(t, 30*time.Second, vaultCopiesTTL)
+	assert.Equal(t, 5*time.Second, vaultCopiesErrorTTL)
 }
