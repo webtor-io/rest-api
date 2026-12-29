@@ -98,11 +98,10 @@ func RegisterWebFlags(f []cli.Flag) []cli.Flag {
 	)
 }
 
-// maxResourceBody caps the POST /resource/ body. torrent-store takes at most
-// torrentStoreMaxMsgSize per message, the .torrent included, so a larger body
-// can never be stored. Read whole, it only cost memory before the push
-// failed: parsing a .torrent allocates several times its size.
-const maxResourceBody = torrentStoreMaxMsgSize
+// maxResourceBody caps the POST /resource/ body. Decoding a .torrent can take a
+// hundred times its size in memory, and the pod has 2 GiB. It's also the most
+// metadata the BitTorrent client takes for a magnet.
+const maxResourceBody = 16 << 20
 
 var errBodyTooLarge = &apiError{
 	Status: http.StatusRequestEntityTooLarge,
@@ -111,7 +110,7 @@ var errBodyTooLarge = &apiError{
 
 // @Summary Stores resource
 // @Description Receives torrent or magnet-uri in request body.
-// @Description A body over 50 MiB is refused with 413.
+// @Description A body over 16 MiB is refused with 413.
 // @Description If magnet-uri provided instead of torrent, then it tries to fetch torrent from BitTorrent network (timeout 3 minutes).
 // @Description A magnet-uri without tr= trackers that resolves to a private (BEP 27) torrent not stored yet is refused with 422 private_magnet: such a torrent only works through trackers, so upload its .torrent file or add your tracker to the magnet.
 // @Description A private torrent is answered with "private": true and without its trackers. Who calls is read from the signed X-Token header only.
