@@ -57,7 +57,7 @@ func TestPostResourceBodyLimit(t *testing.T) {
 			assert.Equal(t, tc.code, rec.Code, rec.Body.String())
 			assert.LessOrEqual(t, z.n, tc.maxRead, "bytes read")
 			if tc.code == http.StatusRequestEntityTooLarge {
-				assert.JSONEq(t, `{"error":"request body too large: at most 52428800 bytes"}`, rec.Body.String())
+				assert.JSONEq(t, `{"error":"request body too large: at most 16777216 bytes"}`, rec.Body.String())
 			}
 		})
 	}
